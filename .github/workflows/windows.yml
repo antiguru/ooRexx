@@ -1,0 +1,114 @@
+name: Windows patches
+
+on:
+  push:
+    branches: [ci/patches-5.3.0]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  REV: "14283"
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Export trunk and apply the patches
+        run: |
+          command -v svn || { sudo apt-get update -qq; sudo apt-get install -y -qq subversion; }
+          url=https://svn.code.sf.net/p/oorexx/code-0
+          # an export has no revision, so the build level is passed to CMake
+          svn info -r $REV --show-item last-changed-revision $url/main/trunk > level.txt
+          mkdir src
+          svn export -q -r $REV $url/main/trunk src/clean
+          svn export -q -r $REV $url/test/trunk src/test
+          cp -r src/clean src/patched
+          patch -d src/patched -p0 --fuzz=0 < patches/main.patch
+          # both variants run the new tests
+          patch -d src/test -p0 --fuzz=0 < patches/test.patch
+          cp level.txt patches/groups.txt src/
+          tar czf src.tgz src
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: src.tgz
+
+  windows:
+    needs: source
+    runs-on: windows-2022
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { variant: clean, arch: x64 }
+          - { variant: patched, arch: x64 }
+          - { variant: patched, arch: x86 }
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+      - name: Unpack
+        shell: bash
+        run: tar xzf src.tgz
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Build
+        shell: cmd
+        run: |
+          set /p lvl=<src\level.txt
+          mkdir build
+          cd build
+          cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DORX_BLD_LVL=%lvl% ..\src\${{ matrix.variant }} > ..\cmake.log 2>&1 || (type ..\cmake.log & exit /b 1)
+          ninja > ..\ninja.log 2>&1
+          set rc=%errorlevel%
+          findstr /i /c:"error" /c:"warning C" ..\ninja.log
+          bin\rexx.exe -v
+          exit /b %rc%
+      # one process for each group, so that a crash does not hide the others
+      - name: Changed test groups, three times
+        shell: pwsh
+        timeout-minutes: 40
+        run: |
+          $w = $env:GITHUB_WORKSPACE
+          $env:PATH = "$w\build\bin;$w\src\test;$w\src\test\framework;$env:PATH"
+          New-Item -ItemType Directory "$w\groups" | Out-Null
+          New-Item -ItemType File "$w\empty.txt" | Out-Null
+          Set-Location "$w\src\test"
+          foreach ($g in Get-Content "$w\src\groups.txt") {
+            $n = [IO.Path]::GetFileNameWithoutExtension($g)
+            foreach ($i in 1..3) {
+              $o = "$w\groups\$n.$i.txt"
+              $p = Start-Process rexx.exe -ArgumentList $g -NoNewWindow -PassThru -RedirectStandardInput "$w\empty.txt" -RedirectStandardOutput $o -RedirectStandardError "$o.err"
+              $h = $p.Handle  # without this, ExitCode stays empty
+              if ($p.WaitForExit(240000)) { $rc = '0x{0:X8}' -f $p.ExitCode } else { taskkill /T /F /PID $p.Id | Out-Null; $rc = 'TIMEOUT' }
+              Write-Output "== $n run $i rc=$rc"
+              Select-String -Path $o -Pattern '^(Tests ran|Failures|Errors):|^ *Test:' | ForEach-Object { "   " + $_.Line.Trim() }
+            }
+          }
+          exit 0
+      - name: Full suite
+        if: always()
+        shell: cmd
+        timeout-minutes: 60
+        run: |
+          set PATH=%GITHUB_WORKSPACE%\build\bin;%GITHUB_WORKSPACE%\src\test;%GITHUB_WORKSPACE%\src\test\framework;%PATH%
+          cd src\test
+          rexx testOORexx.rex -s < NUL > %GITHUB_WORKSPACE%\suite.log 2>&1
+          echo exit code %errorlevel%
+          findstr /r /c:"^Tests ran" /c:"^Failures" /c:"^Errors" /c:"^ *Test:" %GITHUB_WORKSPACE%\suite.log
+          exit /b 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs-${{ matrix.variant }}-${{ matrix.arch }}
+          path: |
+            cmake.log
+            ninja.log
+            groups/
+            suite.log
