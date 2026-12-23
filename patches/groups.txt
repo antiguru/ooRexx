@@ -7,4 +7,4 @@ ooRexx/base/class/Stream.testGroup
 ooRexx/base/keyword/ADDRESS.testGroup
 ooRexx/base/rexxutil/SysEventSem.testGroup
 ooRexx/base/rexxutil/SysFileXXX.testGroup
-ooRexx/extensions/csvstream/csvStream.testGroup
+ooRexx/base/expressions/EXPONENT.testGroup

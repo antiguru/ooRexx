@@ -1,3 +1,3 @@
-# Windows check of the patches for ooRexx 5.3.0
+# Windows and macOS check of ooRexx trunk
 
-This branch builds ooRexx trunk on Windows with the patches attached to the open SourceForge tickets. It holds no ooRexx sources: the workflow exports them from SourceForge at a fixed revision. `patches/main.patch` and `patches/test.patch` are the patches of #2280 to #2284, #2286 to #2294, #2305, #2307 and #2308 together, against r14283. The `clean` job runs the same tests without `main.patch`, to show which failures the patches fix.
+This branch builds ooRexx trunk r14310, which has the fixes committed as r14285 to r14309, on Windows and macOS. It holds no ooRexx sources: the workflow exports them from SourceForge at a fixed revision. `patches/main.patch` and `patches/test.patch` are the patches of #2314. All variants run the same tests: `trunk` is r14310, `patched` adds `main.patch`, and `before` (macOS only) is r14284, the last revision without the fixes.

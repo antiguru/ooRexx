@@ -1,4 +1,4 @@
-name: Windows patches
+name: Windows and macOS
 
 on:
   push:
@@ -9,7 +9,9 @@ permissions:
   contents: read
 
 env:
-  REV: "14283"
+  REV: "14310"
+  # the last revision without the fixes
+  BEFORE: "14284"
 
 jobs:
   source:
@@ -24,11 +26,12 @@ jobs:
           # an export has no revision, so the build level is passed to CMake
           svn info -r $REV --show-item last-changed-revision $url/main/trunk > level.txt
           mkdir src
-          svn export -q -r $REV $url/main/trunk src/clean
+          svn export -q -r $REV $url/main/trunk src/trunk
+          svn export -q -r $BEFORE $url/main/trunk src/before
           svn export -q -r $REV $url/test/trunk src/test
-          cp -r src/clean src/patched
+          cp -r src/trunk src/patched
           patch -d src/patched -p0 --fuzz=0 < patches/main.patch
-          # both variants run the new tests
+          # all variants run the new tests
           patch -d src/test -p0 --fuzz=0 < patches/test.patch
           cp level.txt patches/groups.txt src/
           tar czf src.tgz src
@@ -45,7 +48,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { variant: clean, arch: x64 }
+          - { variant: trunk, arch: x64 }
           - { variant: patched, arch: x64 }
           - { variant: patched, arch: x86 }
     steps:
@@ -110,5 +113,66 @@ jobs:
           path: |
             cmake.log
             ninja.log
+            groups/
+            suite.log
+
+  macos:
+    needs: source
+    runs-on: macos-15
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [before, trunk, patched]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+      - name: Unpack
+        run: tar xzf src.tgz
+      - name: Build
+        run: |
+          cmake -S src/${{ matrix.variant }} -B build -DCMAKE_BUILD_TYPE=Release -DORX_BLD_LVL=$(cat src/level.txt) > cmake.log 2>&1 || { cat cmake.log; exit 1; }
+          grep -i pipe2 cmake.log || true
+          cmake --build build --parallel 3 > build.log 2>&1 || { tail -80 build.log; exit 1; }
+          grep 'warning:' build.log | sort -u | head -40 || true
+          build/bin/rexx -v
+          {
+            echo "PATH=$PWD/build/bin:$PWD/src/test:$PWD/src/test/framework:$PATH"
+            echo "DYLD_LIBRARY_PATH=$PWD/build/lib:$PWD/build/bin"
+          } >> $GITHUB_ENV
+      # one process for each group, so that a crash does not hide the others
+      - name: Changed test groups, three times
+        timeout-minutes: 45
+        run: |
+          mkdir groups
+          cd src/test
+          for g in $(cat ../groups.txt) ooRexx/base/rexxutil/platform/unix/SysForkWait.testGroup; do
+            n=$(basename $g .testGroup)
+            for i in 1 2 3; do
+              o=$GITHUB_WORKSPACE/groups/$n.$i.txt
+              rc=0
+              # macOS has no timeout(1)
+              perl -e 'alarm 240; exec @ARGV' rexx $g < /dev/null > $o 2>&1 || rc=$?
+              echo "== $n run $i rc=$rc"
+              grep -E '^(Tests ran|Failures|Errors):|^ *Test:' $o || true
+            done
+          done
+      - name: Full suite
+        if: always()
+        timeout-minutes: 60
+        run: |
+          cd src/test
+          rc=0
+          rexx testOORexx.rex -s < /dev/null > $GITHUB_WORKSPACE/suite.log 2>&1 || rc=$?
+          echo "exit code $rc"
+          grep -E '^(Tests ran|Failures|Errors):|^ *Test:' $GITHUB_WORKSPACE/suite.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs-${{ matrix.variant }}-macos
+          path: |
+            cmake.log
+            build.log
             groups/
             suite.log
