@@ -1,10 +1,7 @@
-ooRexx/API/oo/METHOD.testGroup
-ooRexx/base/bif/ERRORTEXT.testGroup
-ooRexx/base/class/Alarm.testGroup
-ooRexx/base/class/CommandHandler.testGroup
-ooRexx/base/class/Message.testGroup
-ooRexx/base/class/Stream.testGroup
-ooRexx/base/keyword/ADDRESS.testGroup
-ooRexx/base/rexxutil/SysEventSem.testGroup
-ooRexx/base/rexxutil/SysFileXXX.testGroup
-ooRexx/base/expressions/EXPONENT.testGroup
+ooRexx/base/class/Array.testGroup
+ooRexx/base/class/Class.testGroup
+ooRexx/base/class/Directory.testGroup
+ooRexx/base/class/Method.testGroup
+ooRexx/base/class/Supplier.testGroup
+ooRexx/base/security.manager/SecurityManager.testGroup
+ooRexx/extensions/rxregexp/rxregexp.testGroup

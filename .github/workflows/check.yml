@@ -9,9 +9,7 @@ permissions:
   contents: read
 
 env:
-  REV: "14310"
-  # the last revision without the fixes
-  BEFORE: "14284"
+  REV: "14328"
 
 jobs:
   source:
@@ -27,12 +25,14 @@ jobs:
           svn info -r $REV --show-item last-changed-revision $url/main/trunk > level.txt
           mkdir src
           svn export -q -r $REV $url/main/trunk src/trunk
-          svn export -q -r $BEFORE $url/main/trunk src/before
           svn export -q -r $REV $url/test/trunk src/test
           cp -r src/trunk src/patched
           patch -d src/patched -p0 --fuzz=0 < patches/main.patch
-          # all variants run the new tests
+          # all variants run the changed test groups with the new tests. They crash
+          # trunk, so its full suite runs without them.
+          cp -r src/test src/suite-trunk
           patch -d src/test -p0 --fuzz=0 < patches/test.patch
+          cp -r src/test src/suite-patched
           cp level.txt patches/groups.txt src/
           tar czf src.tgz src
       - uses: actions/upload-artifact@v4
@@ -89,7 +89,7 @@ jobs:
               $o = "$w\groups\$n.$i.txt"
               $p = Start-Process rexx.exe -ArgumentList $g -NoNewWindow -PassThru -RedirectStandardInput "$w\empty.txt" -RedirectStandardOutput $o -RedirectStandardError "$o.err"
               $h = $p.Handle  # without this, ExitCode stays empty
-              if ($p.WaitForExit(240000)) { $rc = '0x{0:X8}' -f $p.ExitCode } else { taskkill /T /F /PID $p.Id | Out-Null; $rc = 'TIMEOUT' }
+              if ($p.WaitForExit(120000)) { $rc = '0x{0:X8}' -f $p.ExitCode } else { taskkill /T /F /PID $p.Id | Out-Null; $rc = 'TIMEOUT' }
               Write-Output "== $n run $i rc=$rc"
               Select-String -Path $o -Pattern '^(Tests ran|Failures|Errors):|^ *Test:' | ForEach-Object { "   " + $_.Line.Trim() }
             }
@@ -100,8 +100,9 @@ jobs:
         shell: cmd
         timeout-minutes: 60
         run: |
-          set PATH=%GITHUB_WORKSPACE%\build\bin;%GITHUB_WORKSPACE%\src\test;%GITHUB_WORKSPACE%\src\test\framework;%PATH%
-          cd src\test
+          set T=%GITHUB_WORKSPACE%\src\suite-${{ matrix.variant }}
+          set PATH=%GITHUB_WORKSPACE%\build\bin;%T%;%T%\framework;%PATH%
+          cd %T%
           rexx testOORexx.rex -s < NUL > %GITHUB_WORKSPACE%\suite.log 2>&1
           echo exit code %errorlevel%
           findstr /r /c:"^Tests ran" /c:"^Failures" /c:"^Errors" /c:"^ *Test:" %GITHUB_WORKSPACE%\suite.log
@@ -123,7 +124,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [before, trunk, patched]
+        variant: [trunk, patched]
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -147,13 +148,13 @@ jobs:
         run: |
           mkdir groups
           cd src/test
-          for g in $(cat ../groups.txt) ooRexx/base/rexxutil/platform/unix/SysForkWait.testGroup; do
+          for g in $(cat ../groups.txt); do
             n=$(basename $g .testGroup)
             for i in 1 2 3; do
               o=$GITHUB_WORKSPACE/groups/$n.$i.txt
               rc=0
               # macOS has no timeout(1)
-              perl -e 'alarm 240; exec @ARGV' rexx $g < /dev/null > $o 2>&1 || rc=$?
+              perl -e 'alarm 120; exec @ARGV' rexx $g < /dev/null > $o 2>&1 || rc=$?
               echo "== $n run $i rc=$rc"
               grep -E '^(Tests ran|Failures|Errors):|^ *Test:' $o || true
             done
@@ -162,7 +163,8 @@ jobs:
         if: always()
         timeout-minutes: 60
         run: |
-          cd src/test
+          cd src/suite-${{ matrix.variant }}
+          export PATH="$PWD:$PWD/framework:$PATH"
           rc=0
           rexx testOORexx.rex -s < /dev/null > $GITHUB_WORKSPACE/suite.log 2>&1 || rc=$?
           echo "exit code $rc"

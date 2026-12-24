@@ -1,48 +1,282 @@
-Index: ooRexx/API/oo/METHOD.testGroup
+Index: ooRexx/base/class/Array.testGroup
 ===================================================================
---- ooRexx/API/oo/METHOD.testGroup	(revision 14283)
-+++ ooRexx/API/oo/METHOD.testGroup	(working copy)
-@@ -451,6 +451,15 @@
-   self~expectSyntax('88.907')
-   tester~TestInt64Arg('-9223372036854775809')
+--- ooRexx/base/class/Array.testGroup
++++ ooRexx/base/class/Array.testGroup
+@@ -2262,6 +2262,16 @@ syntax:
+   a = .Array~new; a[2, 3, 5, 7] = "value"; a[11, 13, 17, 19] = "other"; self~assertSame("value", a[2, 3, 5, 7])
  
-+-- bug #2314: a number between -1 and 0 that rounds to -1 lost its sign
-+::method test_negative_rounds_to_minus_1
-+  tester = .METHODtester~new
-+  nines = '9'~copies(25)
-+  self~assertSame(-1, tester~TestInt64Arg('-0.'nines))
-+  self~assertSame(1, tester~TestInt64Arg('0.'nines))
-+  self~assertSame(-1, tester~TestWholeNumberArg('-0.'nines))
-+  self~assertSame(1, tester~TestWholeNumberArg('0.'nines))
+ 
++-- an == method that returns no value crashed the interpreter
++::method test_hasItem_equal_without_result
++  self~expectSyntax(91.999)
++  .array~of(1)~hasItem(.EqualWithoutResult~new)
 +
- -- test uint64_t
- ::method 'testuint6401'
-   tester = .METHODtester~new
-Index: ooRexx/base/expressions/EXPONENT.testGroup
++::method test_hasItem_string_equal_without_result
++  self~expectSyntax(91.999)
++  .array~of("a")~hasItem(.StringEqualWithoutResult~new("a"))
++
++
+ /* Test whether both collections contain the same entries.
+    returns .true, if the same, .false else
+ */
+@@ -2316,4 +2326,13 @@ syntax:
+   return .true
+ 
+ 
++::class EqualWithoutResult
++::method "=="
++  return
++
++::class StringEqualWithoutResult subclass String
++::method "=="
++  return
++
++
+ ::options novalue syntax
+Index: ooRexx/base/class/Directory.testGroup
 ===================================================================
---- ooRexx/base/expressions/EXPONENT.testGroup	(revision 14283)
-+++ ooRexx/base/expressions/EXPONENT.testGroup	(working copy)
-@@ -492,5 +492,23 @@
-    Numeric Digits 3
-    self~assertSame(3 ** 1.05, 3)
+--- ooRexx/base/class/Directory.testGroup
++++ ooRexx/base/class/Directory.testGroup
+@@ -952,6 +952,18 @@ makeColl: procedure
+   self~assertSame(3,a~items)
  
-+-- bug #2314: an exponent between -1 and 0 that rounds to -1 lost its sign
-+::method test_negative_exponent_rounds_to_minus_1
-+   self~assertSame(0.5, 2 ** '-0.9999999999')
-+   self~assertSame(0.1, 10 ** '-0.9999999999')
-+   self~assertSame(0.5, 2 ** '-0.99999999995')
-+   self~assertSame(0.5, 2 ** '-1.0000000001')
-+   self~assertSame(0.125, 2 ** '-2.9999999999')
-+   -- the positive ones have always worked
-+   self~assertSame(2, 2 ** '0.9999999999')
-+   Numeric Digits 1
-+   self~assertSame(0.5, 2 ** '-0.99')
  
-+-- all the digits count, so this is not a whole number
-+::method test_negative_exponent_not_rounded
-+   self~expectSyntax(26.8)
-+   Numeric Digits 10
-+   x = 2 ** '-0.9999999999'
++-- searching for an item crashed the interpreter if a method set with
++-- SETMETHOD returns no value
++::method test_setmethod_without_result
++  d = .directory~new
++  d~setMethod("NOTHING", "return")
++  self~assertSame(.nil, d~index(5))
++  self~assertFalse(d~hasItem(5))
++  d~setMethod("FIVE", "return 5")
++  self~assertSame("FIVE", d~index(5))
++  self~assertTrue(d~hasItem(5))
 +
 +
- ::options novalue error
+ 
+ 
+ 
+Index: ooRexx/base/class/Supplier.testGroup
+===================================================================
+--- ooRexx/base/class/Supplier.testGroup
++++ ooRexx/base/class/Supplier.testGroup
+@@ -95,6 +95,14 @@ syntax:
+   return condition("o")~code
+ 
+ 
++-- an AVAILABLE method that returns no value crashed the interpreter
++::method test_dowith_available_without_result
++  self~expectSyntax(91.999)
++  do with item value over .AvailableWithoutResult~new(.array~of("v"), .array~of("i"))
++    self~fail("the loop should not run:" value)
++  end
++
++
+ ::class "SupplierWithoutInit" subclass Supplier
+ ::method init
+ 
+@@ -125,4 +133,9 @@ syntax:
+   i += 1
+ 
+ 
++::class AvailableWithoutResult subclass Supplier
++::method available
++  return
++
++
+ ::options all syntax
+Index: ooRexx/base/class/Class.testGroup
+===================================================================
+--- ooRexx/base/class/Class.testGroup
++++ ooRexx/base/class/Class.testGroup
+@@ -1258,6 +1258,25 @@ signal off novalue
+ 
+   self~assertSame(0, .DefineTester~subclasses~items)
+ 
++
++-- the NEW method of the Object class, sent to a built-in class with a scope
++-- override, made an object that crashed the interpreter when it was used
++::method test_new_scope_override_builtin_class
++  do class over .Array, .Bag, .Directory, .List, .Queue, .Set, .Stem, .String, .Table
++    self~assertSame(93.967, self~newWithScope(class), class~id)
++  end
++  -- this is no problem for the classes written in Rexx
++  self~assertSame("created", self~newWithScope(.Object))
++  self~assertSame("created", self~newWithScope(.testDefine1))
++
++::method newWithScope private
++  use strict arg class
++  signal on syntax
++  .Message~new(class, .array~of("NEW", .Class))~send
++  return "created"
++  syntax:
++  return condition("o")~code
++
+ -- some classes to test the effects of define
+ ::Class DefineTesterBase
+ ::method testOverride
+Index: ooRexx/base/class/Method.testGroup
+===================================================================
+--- ooRexx/base/class/Method.testGroup
++++ ooRexx/base/class/Method.testGroup
+@@ -58,6 +58,45 @@ return testResult
+   return self~class~newFileTest
+ ::attribute newFileTest get class
+ 
++
++-- a method of a built-in class crashed the interpreter, or returned garbage,
++-- when it was run on an object of another class
++::method test_builtin_method_on_other_class
++  tests = .array~of( -
++    (.Object, .Array, "SORTWITH", .array~of(.Comparator~new)), -
++    (.Object, .Array, "ITEMS",    .array~new), -
++    (.Object, .Stem,  "ITEMS",    .array~new), -
++    (.Object, .String, "LENGTH",  .array~new), -
++    (.Object, .Method, "SOURCE",  .array~new), -
++    (.Object, .Class, "ID",       .array~new), -
++    (.String, .Array, "ITEMS",    .array~new), -
++    (.Array,  .List,  "ITEMS",    .array~new), -
++    (.Table,  .Array, "ITEMS",    .array~new), -
++    (.Table,  .StringTable, "ENTRY", .array~of("A")), -
++    (.Table,  .Directory, "SETMETHOD", .array~of("A", "return 1")))
++  do test over tests
++    self~assertSame(98.901, self~runBorrowed(test[1], test[2]~method(test[3]), test[4]), test[1]~id test[2]~id test[3])
++  end
++
++-- the methods that work on the receiver can still be used
++::method test_builtin_method_on_related_class
++  self~assertSame(0, self~runBorrowed(.Array,  .Queue~method("ITEMS"), .array~new))
++  self~assertSame(0, self~runBorrowed(.Queue,  .Array~method("ITEMS"), .array~new))
++  self~assertSame(0, self~runBorrowed(.Directory, .Table~method("ITEMS"), .array~new))
++  self~assertSame(0, self~runBorrowed(.Relation, .Table~method("ITEMS"), .array~new))
++  self~assertSame("a BORROWER", self~runBorrowed(.Array, .Object~method("OBJECTNAME"), .array~new))
++
++::method runBorrowed private
++  use strict arg class, method, arguments
++  borrower = class~subclass("BORROWER")
++  borrower~define("BORROWED", method)
++  signal on syntax
++  if class == .String then receiver = borrower~new("abc")
++  else receiver = borrower~new
++  return receiver~sendWith("BORROWED", arguments)
++  syntax:
++  return condition("o")~code
++
+ -- set up 'newFileTest'
+ ::method activate class
+   expose arg newFileTest
+Index: ooRexx/base/security.manager/SecurityManager.testGroup
+===================================================================
+--- ooRexx/base/security.manager/SecurityManager.testGroup
++++ ooRexx/base/security.manager/SecurityManager.testGroup
+@@ -613,6 +613,38 @@ return testResult
+   theRC = issueCmd("rexx" program~quotedName, output)
+   self~assertSame("98.900 mine.", output~makeString("line", "|"), "rexx ended with rc" theRC)
+ 
++
++-- as above, but the condition is a RAISE that a caller traps with SIGNAL ON:
++-- the error in CLOSE could not be trapped, and ended the process
++::method test_stream_replace_close_error_after_raise
++  source = .array~of( -
++    "m = .Method~new('RUN', .array~of(""call on user done name handler"", ""call lineout 'replaced.tmp.txt', 'x'"", -", -
++    "  ""interpret 'raise user done return'"", ""exit"", ""handler: raise propagate""))", -
++    "m~setSecurityManager(.mgr~new)", -
++    "c = .object~subclass('C')", -
++    "c~define('RUN', m)", -
++    "signal on any", -
++    "c~new~run", -
++    "say 'no condition'", -
++    "exit", -
++    "any:", -
++    "  say condition('C') condition('D')", -
++    "::class mgr", -
++    "::method unknown", -
++    "  use arg name, args", -
++    "  if name \= 'STREAM' then return 0", -
++    "  args[1]~stream = .sink~new", -
++    "  return 1", -
++    "::class sink", -
++    "::method lineout", -
++    "  return 0", -
++    "::method close", -
++    "  raise syntax 98.900 array('mine')")
++  program = self~tempFile("stream_replace_close_raise.tmp.rex")~create(source)
++  output = .array~new
++  theRC = issueCmd("rexx" program~quotedName, output)
++  self~assertSame("USER DONE", output~makeString("line", "|")~strip, "rexx ended with rc" theRC)
++
+ -- @@disabled@@ Security manager only triggers on stream BIFs, not for .Stream methods
+ ::method disabled_test_stream_class
+   mgr = .Collector~new
+Index: ooRexx/base/class/Directory.testGroup
+===================================================================
+--- ooRexx/base/class/Directory.testGroup
++++ ooRexx/base/class/Directory.testGroup
+@@ -964,6 +964,24 @@ makeColl: procedure
+   self~assertTrue(d~hasItem(5))
+ 
+ 
++-- a native method set with SETMETHOD that runs the methods of the directory
++-- again overflowed the stack
++::method test_setmethod_endless_recursion
++  do name over "SUPPLIER", "ALLITEMS"
++    self~assertSame(11.1, self~recursionCode(name), name)
++  end
++
++::method recursionCode private
++  use strict arg name
++  d = .directory~new
++  d~setMethod("AGAIN", .directory~method(name))
++  signal on syntax
++  d~again
++  return "no error"
++  syntax:
++  return condition("o")~code
++
++
+ 
+ 
+ 
+Index: ooRexx/extensions/rxregexp/rxregexp.testGroup
+===================================================================
+--- ooRexx/extensions/rxregexp/rxregexp.testGroup
++++ ooRexx/extensions/rxregexp/rxregexp.testGroup
+@@ -879,6 +879,38 @@ return testResult
+   return condition("o")~code
+ 
+ 
++-- a pattern with very many open parentheses, or alternatives, overflowed the
++-- stack
++::method test_deep_nesting
++  p = .RegularExpression~new
++  self~assertSame(0, p~parse("("~copies(1000) || "a" || ")"~copies(1000)))
++  self~assertTrue(p~match("a"))
++  self~assertFalse(p~match("b"))
++  self~assertSame(7, p~parse("("~copies(1001) || "a" || ")"~copies(1001)))
++  self~assertSame(7, p~parse("("~copies(100000) || "a" || ")"~copies(100000)))
++  -- only the depth counts, not the number of parentheses
++  self~assertSame(0, p~parse("(a)"~copies(2000)))
++  self~assertTrue(p~match("a"~copies(2000)))
++
++::method test_deep_nesting_init
++  self~expectSyntax(38.0)
++  .RegularExpression~new("("~copies(1001) || "a" || ")"~copies(1001))
++
++::method test_many_alternatives
++  p = .RegularExpression~new
++  self~assertSame(0, p~parse("ab|"~copies(1000000)"cd"))
++  self~assertTrue(p~match("ab"))
++  self~assertTrue(p~match("cd"))
++  self~assertFalse(p~match("ac"))
++  self~assertSame(0, p~parse("x(a|bc|(d|e)*|f+)y|z"))
++  do s over .array~of("xay", "xbcy", "xy", "xdedy", "xffy", "z")
++    self~assertTrue(p~match(s), s)
++  end
++  do s over .array~of("x", "xaby", "xfdy", "xz", "zz", "")
++    self~assertFalse(p~match(s), s)
++  end
++
++
+ ::class RegularExpressionNoInit subclass RegularExpression
+ ::method init                          -- on purpose, no init:super
+ 
