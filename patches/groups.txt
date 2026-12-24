@@ -1,7 +1,6 @@
-ooRexx/base/class/Array.testGroup
-ooRexx/base/class/Class.testGroup
-ooRexx/base/class/Directory.testGroup
-ooRexx/base/class/Method.testGroup
-ooRexx/base/class/Supplier.testGroup
-ooRexx/base/security.manager/SecurityManager.testGroup
-ooRexx/extensions/rxregexp/rxregexp.testGroup
+ooRexx/base/class/Stream.testGroup
+ooRexx/base/class/File.testGroup
+ooRexx/base/bif/LINEOUT.testGroup
+ooRexx/base/bif/CHAROUT.testGroup
+ooRexx/extensions/hostemu/hostemu.testGroup
+ooRexx/extensions/rxftp/rxftp.testGroup

@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  REV: "14328"
+  REV: "14350"
 
 jobs:
   source:
@@ -28,12 +28,12 @@ jobs:
           svn export -q -r $REV $url/test/trunk src/test
           cp -r src/trunk src/patched
           patch -d src/patched -p0 --fuzz=0 < patches/main.patch
-          # all variants run the changed test groups with the new tests. They crash
-          # trunk, so its full suite runs without them.
+          # all variants run the changed test groups with the new tests. One hangs
+          # on trunk, so its full suite runs without them.
           cp -r src/test src/suite-trunk
           patch -d src/test -p0 --fuzz=0 < patches/test.patch
           cp -r src/test src/suite-patched
-          cp level.txt patches/groups.txt src/
+          cp level.txt patches/groups.txt patches/fulldisk.rex src/
           tar czf src.tgz src
       - uses: actions/upload-artifact@v4
         with:
@@ -93,6 +93,32 @@ jobs:
               Write-Output "== $n run $i rc=$rc"
               Select-String -Path $o -Pattern '^(Tests ran|Failures|Errors):|^ *Test:' | ForEach-Object { "   " + $_.Line.Trim() }
             }
+          }
+          exit 0
+      # a real full disk: a small virtual one, formatted with FAT
+      - name: Full disk
+        if: always()
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $w = $env:GITHUB_WORKSPACE
+          $env:PATH = "$w\build\bin;$env:PATH"
+          @"
+          create vdisk file="$w\small.vhd" maximum=16 type=fixed
+          select vdisk file="$w\small.vhd"
+          attach vdisk
+          create partition primary
+          format fs=fat quick
+          assign letter=V
+          "@ | Set-Content -Encoding ascii "$w\dp.txt"
+          diskpart /s "$w\dp.txt"
+          foreach ($part in 'close', 'retry', 'append', 'execio') {
+            $o = "$w\disk.$part.txt"
+            $p = Start-Process rexx.exe -ArgumentList "$w\src\fulldisk.rex", $part, 'V:\' -NoNewWindow -PassThru -RedirectStandardOutput $o -RedirectStandardError "$o.err"
+            $h = $p.Handle
+            if ($p.WaitForExit(60000)) { $rc = $p.ExitCode } else { taskkill /T /F /PID $p.Id | Out-Null; $rc = 'TIMEOUT' }
+            Write-Output "== $part rc=$rc"
+            Get-Content $o, "$o.err"
           }
           exit 0
       - name: Full suite

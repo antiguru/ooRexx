@@ -1,282 +1,315 @@
-Index: ooRexx/base/class/Array.testGroup
+Index: ooRexx/base/class/Stream.testGroup
 ===================================================================
---- ooRexx/base/class/Array.testGroup
-+++ ooRexx/base/class/Array.testGroup
-@@ -2262,6 +2262,16 @@ syntax:
-   a = .Array~new; a[2, 3, 5, 7] = "value"; a[11, 13, 17, 19] = "other"; self~assertSame("value", a[2, 3, 5, 7])
+--- ooRexx/base/class/Stream.testGroup	(revision 14350)
++++ ooRexx/base/class/Stream.testGroup	(working copy)
+@@ -112,6 +112,48 @@
+   self~assertSame("READY:", ret)
  
  
-+-- an == method that returns no value crashed the interpreter
-+::method test_hasItem_equal_without_result
-+  self~expectSyntax(91.999)
-+  .array~of(1)~hasItem(.EqualWithoutResult~new)
 +
-+::method test_hasItem_string_equal_without_result
-+  self~expectSyntax(91.999)
-+  .array~of("a")~hasItem(.StringEqualWithoutResult~new("a"))
++-- a write that fails because the disk is full: the size limit of a process has
++-- the same effect, if its signal is ignored
++::method test_disk_full
++  if .ooRexxUnit.OSName = "WINDOWS" then return
 +
++  program = "delMe.stream.diskfull.rex"
++  target = "delMe.stream.diskfull.out"
++  code = .array~of( -
++    "parse arg file count length", -
++    "call on notready", -
++    "failed = 0", -
++    "do i = 1 to count until failed", -
++    "  result = lineout(file, copies('x', length))", -
++    "end", -
++    "say (result = 0) failed", -
++    "failed = 0", -
++    "closed = stream(file, 'c', 'close')", -
++    "say closed~left(6) failed", -
++    "exit", -
++    "notready: failed = 1; return")
++  .file~new(program)~delete
++  .file~writeLines(program, code, "Replace")
 +
- /* Test whether both collections contain the same entries.
-    returns .true, if the same, .false else
- */
-@@ -2316,4 +2326,13 @@ syntax:
-   return .true
- 
- 
-+::class EqualWithoutResult
-+::method "=="
-+  return
++  rexx = .rexxinfo~executable~absolutePath
++  -- 8 blocks are 4096 or 8192 bytes.  Many short lines: a LINEOUT fails (it
++  -- did not return), and the close, which can't write the rest, too
++  -- Few lines, that all fit in the buffer: only the close can fail
++  expected = .array~of("0 1", "ERROR: 1", "1 0", "ERROR: 1")
++  actual = .array~new
++  do arguments over .array~of("5000 50", "1 3000")
++    .file~new(target)~delete
++    output = .array~new
++    limit = (arguments~word(1) = 1)~?(1, 8)
++    address sh "trap '' XFSZ; ulimit -f" limit"; '"rexx"'" program target arguments -
++      with output using (output) error using (.array~new)
++    actual~appendAll(output)
++  end
++  .file~new(program)~delete
++  .file~new(target)~delete
++  self~assertEquals(expected, actual)
 +
-+::class StringEqualWithoutResult subclass String
-+::method "=="
-+  return
-+
-+
- ::options novalue syntax
-Index: ooRexx/base/class/Directory.testGroup
+ ::method test_charin_large_pieces
+   -- bug #2208: a CHARIN at least as large as the stream's buffer (4096)
+   -- reads straight into its result; mixed with small reads, positioned
+Index: ooRexx/base/class/File.testGroup
 ===================================================================
---- ooRexx/base/class/Directory.testGroup
-+++ ooRexx/base/class/Directory.testGroup
-@@ -952,6 +952,18 @@ makeColl: procedure
-   self~assertSame(3,a~items)
+--- ooRexx/base/class/File.testGroup	(revision 14350)
++++ ooRexx/base/class/File.testGroup	(working copy)
+@@ -1096,4 +1096,35 @@
+     self~assertTrue(file~canWrite, "canWrite, closed after" how)
+   end
  
- 
-+-- searching for an item crashed the interpreter if a method set with
-+-- SETMETHOD returns no value
-+::method test_setmethod_without_result
-+  d = .directory~new
-+  d~setMethod("NOTHING", "return")
-+  self~assertSame(.nil, d~index(5))
-+  self~assertFalse(d~hasItem(5))
-+  d~setMethod("FIVE", "return 5")
-+  self~assertSame("FIVE", d~index(5))
-+  self~assertTrue(d~hasItem(5))
++
++-- an item without a string value raises an error, which must not cost the file
++-- its contents
++::method test_write_error_keeps_file
++  file = .File~new("delMe.file.keep")
++  bad = .FileTestNoString~new
++  do mode over "Replace", "Append"
++    .File~writeChars(file, "old", "Replace")
++    self~assertTrue(self~writeFails("writeLines", file, .array~of("new", bad), mode), "writeLines" mode)
++    self~assertSame("old", .File~readChars(file), "writeLines" mode)
++    self~assertTrue(self~writeFails("writeChars", file, bad, mode), "writeChars" mode)
++    self~assertSame("old", .File~readChars(file), "writeChars" mode)
++  end
++  file~delete
++  -- and must not make a file
++  self~assertTrue(self~writeFails("writeLines", file, .array~of(bad), "Replace"))
++  self~assertFalse(file~exists)
++
++::method writeFails private
++  signal on syntax
++  .File~sendWith(arg(1), .array~of(arg(2), arg(3), arg(4)))
++  return .false
++syntax:
++  return .true
++
+ ::options all syntax
 +
 +
- 
- 
- 
-Index: ooRexx/base/class/Supplier.testGroup
++-- raises an error when asked for its string value
++::class FileTestNoString
++::method request
++  raise syntax 93.900 array ("no string value")
+Index: ooRexx/extensions/hostemu/hostemu.testGroup
 ===================================================================
---- ooRexx/base/class/Supplier.testGroup
-+++ ooRexx/base/class/Supplier.testGroup
-@@ -95,6 +95,14 @@ syntax:
-   return condition("o")~code
+--- ooRexx/extensions/hostemu/hostemu.testGroup	(revision 14350)
++++ ooRexx/extensions/hostemu/hostemu.testGroup	(working copy)
+@@ -286,5 +286,71 @@
+   self~assertSameList(self~fileLines~section(1, lines), self~toArray(diskr.))
+   self~diskwFileDelete
  
++-- a line can have any length and hold any character
++::method test_execio_any_line
++  address "hostemu"
++  lines = .array~of("a" || "00"x || "b", "00"x, copies("x", 99999), copies("y", 200000), "", "last")
++  -- stem to file to stem
++  diskw. = self~toStem(lines)
++  self~diskwFileDelete
++  "execio * diskw" self~diskwFile "(finis stem diskw."
++  self~assertEquals(0, rc)
++  "execio * diskr" self~diskwFile "(finis stem diskr."
++  self~assertEquals(0, rc)
++  self~assertSameList(lines, self~toArray(diskr.))
++  -- the line number counts lines, not pieces of them
++  "execio 1 diskr" self~diskwFile "5 (finis stem diskr."
++  self~assertEquals(0, rc)
++  self~assertSame("", diskr.1)
++  "execio 1 diskr" self~diskwFile "6 (finis stem diskr."
++  self~assertEquals(0, rc)
++  self~assertSame("last", diskr.1)
++  -- queue to file to queue
++  self~session~empty
++  do line over lines
++    self~session~queue(line)
++  end
++  self~diskwFileDelete
++  "execio * diskw" self~diskwFile "(finis"
++  self~assertEquals(0, rc)
++  "execio * diskr" self~diskwFile "(finis"
++  self~assertEquals(0, rc)
++  self~assertSameList(lines, self~session~makeArray)
++  self~session~empty
++  self~diskwFileDelete
  
-+-- an AVAILABLE method that returns no value crashed the interpreter
-+::method test_dowith_available_without_result
-+  self~expectSyntax(91.999)
-+  do with item value over .AvailableWithoutResult~new(.array~of("v"), .array~of("i"))
-+    self~fail("the loop should not run:" value)
++-- a count too big for an integer was taken modulo 2**32
++::method test_execio_huge_numbers
++  address "hostemu"
++  "execio 4294967297 diskr" self~diskrFile "(finis stem diskr."
++  self~assertEquals(2, rc)
++  self~assertSame(self~diskrLines~items, diskr.0)
++  "execio 1 diskr" self~diskrFile "4294967297 (finis stem diskr."
++  self~assertEquals(2, rc)
++  self~assertEquals(0, diskr.0)
++
++-- the options can be given in any order
++::method test_execio_diskr_skip_any_order
++  address "hostemu"
++  self~session~empty
++  do options over "skip", "skip lifo", "lifo skip", "skip fifo", "skip lifo finis"
++    "execio 2 diskr" self~diskrFile "("options
++    self~assertEquals(0, rc, options)
++    self~assertEquals(0, self~session~queued, options)
 +  end
 +
-+
- ::class "SupplierWithoutInit" subclass Supplier
- ::method init
- 
-@@ -125,4 +133,9 @@ syntax:
-   i += 1
- 
- 
-+::class AvailableWithoutResult subclass Supplier
-+::method available
-+  return
++-- a write that fails gives a return code
++::method test_execio_diskw_error
++  if \.File~new("/dev/full")~exists then return
++  address "hostemu"
++  -- 28 is ENOSPC
++  diskw. = self~toStem(self~fileLines)
++  'execio * diskw "/dev/full" (finis stem diskw.'
++  self~assertEquals(128, rc)
++  self~session~empty
++  self~session~queue("line")
++  'execio * diskw "/dev/full" (finis'
++  self~assertEquals(128, rc)
 +
 +
  ::options all syntax
-Index: ooRexx/base/class/Class.testGroup
+Index: ooRexx/extensions/rxftp/rxftp.testGroup
 ===================================================================
---- ooRexx/base/class/Class.testGroup
-+++ ooRexx/base/class/Class.testGroup
-@@ -1258,6 +1258,25 @@ signal off novalue
- 
-   self~assertSame(0, .DefineTester~subclasses~items)
- 
+--- /dev/null
++++ ooRexx/extensions/rxftp/rxftp.testGroup
+@@ -0,0 +1,141 @@
++#!/usr/bin/env rexx
++/*----------------------------------------------------------------------------*/
++/*                                                                            */
++/* Copyright (c) 2026 Rexx Language      Association. All rights reserved.    */
++/*                                                                            */
++/* This program and the accompanying materials are made available under       */
++/* the terms of the Common Public License v1.0 which accompanies this         */
++/* distribution. A copy is also available at the following address:           */
++/* https://www.oorexx.org/license.html                                        */
++/*                                                                            */
++/* Redistribution and use in source and binary forms, with or                 */
++/* without modification, are permitted provided that the following            */
++/* conditions are met:                                                        */
++/*                                                                            */
++/* Redistributions of source code must retain the above copyright             */
++/* notice, this list of conditions and the following disclaimer.              */
++/* Redistributions in binary form must reproduce the above copyright          */
++/* notice, this list of conditions and the following disclaimer in            */
++/* the documentation and/or other materials provided with the distribution.   */
++/*                                                                            */
++/* Neither the name of Rexx Language Association nor the names                */
++/* of its contributors may be used to endorse or promote products             */
++/* derived from this software without specific prior written permission.      */
++/*                                                                            */
++/* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS        */
++/* "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT          */
++/* LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS          */
++/* FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT   */
++/* OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,      */
++/* SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED   */
++/* TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA,        */
++/* OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY     */
++/* OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING    */
++/* NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS         */
++/* SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.               */
++/*                                                                            */
++/*----------------------------------------------------------------------------*/
 +
-+-- the NEW method of the Object class, sent to a built-in class with a scope
-+-- override, made an object that crashed the interpreter when it was used
-+::method test_new_scope_override_builtin_class
-+  do class over .Array, .Bag, .Directory, .List, .Queue, .Set, .Stem, .String, .Table
-+    self~assertSame(93.967, self~newWithScope(class), class~id)
-+  end
-+  -- this is no problem for the classes written in Rexx
-+  self~assertSame("created", self~newWithScope(.Object))
-+  self~assertSame("created", self~newWithScope(.testDefine1))
++parse source . . s
++group = .TestGroup~new(s)
++group~add(.rxftp.testGroup)
++if group~isAutomatedTest then return group
++suite = group~suite
++testResult = suite~execute
++testResult~print
++return testResult
 +
-+::method newWithScope private
-+  use strict arg class
-+  signal on syntax
-+  .Message~new(class, .array~of("NEW", .Class))~send
-+  return "created"
-+  syntax:
-+  return condition("o")~code
++::requires 'ooTest.frm'
++::requires 'rxftp.cls'
++::requires 'streamsocket.cls'
 +
- -- some classes to test the effects of define
- ::Class DefineTesterBase
- ::method testOverride
-Index: ooRexx/base/class/Method.testGroup
-===================================================================
---- ooRexx/base/class/Method.testGroup
-+++ ooRexx/base/class/Method.testGroup
-@@ -58,6 +58,45 @@ return testResult
-   return self~class~newFileTest
- ::attribute newFileTest get class
- 
++::class "rxftp.testGroup" public subclass ooTestCase
 +
-+-- a method of a built-in class crashed the interpreter, or returned garbage,
-+-- when it was run on an object of another class
-+::method test_builtin_method_on_other_class
-+  tests = .array~of( -
-+    (.Object, .Array, "SORTWITH", .array~of(.Comparator~new)), -
-+    (.Object, .Array, "ITEMS",    .array~new), -
-+    (.Object, .Stem,  "ITEMS",    .array~new), -
-+    (.Object, .String, "LENGTH",  .array~new), -
-+    (.Object, .Method, "SOURCE",  .array~new), -
-+    (.Object, .Class, "ID",       .array~new), -
-+    (.String, .Array, "ITEMS",    .array~new), -
-+    (.Array,  .List,  "ITEMS",    .array~new), -
-+    (.Table,  .Array, "ITEMS",    .array~new), -
-+    (.Table,  .StringTable, "ENTRY", .array~of("A")), -
-+    (.Table,  .Directory, "SETMETHOD", .array~of("A", "return 1")))
-+  do test over tests
-+    self~assertSame(98.901, self~runBorrowed(test[1], test[2]~method(test[3]), test[4]), test[1]~id test[2]~id test[3])
-+  end
++::method tearDown
++  .File~new("delMe.rxftp")~delete
 +
-+-- the methods that work on the receiver can still be used
-+::method test_builtin_method_on_related_class
-+  self~assertSame(0, self~runBorrowed(.Array,  .Queue~method("ITEMS"), .array~new))
-+  self~assertSame(0, self~runBorrowed(.Queue,  .Array~method("ITEMS"), .array~new))
-+  self~assertSame(0, self~runBorrowed(.Directory, .Table~method("ITEMS"), .array~new))
-+  self~assertSame(0, self~runBorrowed(.Relation, .Table~method("ITEMS"), .array~new))
-+  self~assertSame("a BORROWER", self~runBorrowed(.Array, .Object~method("OBJECTNAME"), .array~new))
++-- run a download from a server that gives this answer to RETR
++::method download private
++  use strict arg answer, contents
++  server = .rxftpTestServer~new(answer, contents)
++  ftp = .rxftp~new
++  ftp~ftpSetMode("PASSIVE")
++  self~assertEquals(0, ftp~ftpSetUser(server~address, "user", "secret"))
++  answered = ftp~ftpGet("delMe.rxftp", "remote", "Binary")
++  ftp~ftpLogoff
++  return answered
 +
-+::method runBorrowed private
-+  use strict arg class, method, arguments
-+  borrower = class~subclass("BORROWER")
-+  borrower~define("BORROWED", method)
-+  signal on syntax
-+  if class == .String then receiver = borrower~new("abc")
-+  else receiver = borrower~new
-+  return receiver~sendWith("BORROWED", arguments)
-+  syntax:
-+  return condition("o")~code
++-- a download that the server refuses must not touch the local file
++::method test_get_refused_keeps_file
++  file = .File~new("delMe.rxftp")
++  .File~writeChars(file, "old contents", "Replace")
++  self~assertEquals(-1, self~download("550 no such file", "new"))
++  self~assertSame("old contents", .File~readChars(file))
 +
- -- set up 'newFileTest'
- ::method activate class
-   expose arg newFileTest
-Index: ooRexx/base/security.manager/SecurityManager.testGroup
-===================================================================
---- ooRexx/base/security.manager/SecurityManager.testGroup
-+++ ooRexx/base/security.manager/SecurityManager.testGroup
-@@ -613,6 +613,38 @@ return testResult
-   theRC = issueCmd("rexx" program~quotedName, output)
-   self~assertSame("98.900 mine.", output~makeString("line", "|"), "rexx ended with rc" theRC)
- 
++-- nor leave an empty one
++::method test_get_refused_makes_no_file
++  self~assertEquals(-1, self~download("550 no such file", "new"))
++  self~assertFalse(.File~new("delMe.rxftp")~exists)
 +
-+-- as above, but the condition is a RAISE that a caller traps with SIGNAL ON:
-+-- the error in CLOSE could not be trapped, and ended the process
-+::method test_stream_replace_close_error_after_raise
-+  source = .array~of( -
-+    "m = .Method~new('RUN', .array~of(""call on user done name handler"", ""call lineout 'replaced.tmp.txt', 'x'"", -", -
-+    "  ""interpret 'raise user done return'"", ""exit"", ""handler: raise propagate""))", -
-+    "m~setSecurityManager(.mgr~new)", -
-+    "c = .object~subclass('C')", -
-+    "c~define('RUN', m)", -
-+    "signal on any", -
-+    "c~new~run", -
-+    "say 'no condition'", -
-+    "exit", -
-+    "any:", -
-+    "  say condition('C') condition('D')", -
-+    "::class mgr", -
-+    "::method unknown", -
-+    "  use arg name, args", -
-+    "  if name \= 'STREAM' then return 0", -
-+    "  args[1]~stream = .sink~new", -
-+    "  return 1", -
-+    "::class sink", -
-+    "::method lineout", -
-+    "  return 0", -
-+    "::method close", -
-+    "  raise syntax 98.900 array('mine')")
-+  program = self~tempFile("stream_replace_close_raise.tmp.rex")~create(source)
-+  output = .array~new
-+  theRC = issueCmd("rexx" program~quotedName, output)
-+  self~assertSame("USER DONE", output~makeString("line", "|")~strip, "rexx ended with rc" theRC)
-+
- -- @@disabled@@ Security manager only triggers on stream BIFs, not for .Stream methods
- ::method disabled_test_stream_class
-   mgr = .Collector~new
-Index: ooRexx/base/class/Directory.testGroup
-===================================================================
---- ooRexx/base/class/Directory.testGroup
-+++ ooRexx/base/class/Directory.testGroup
-@@ -964,6 +964,24 @@ makeColl: procedure
-   self~assertTrue(d~hasItem(5))
- 
- 
-+-- a native method set with SETMETHOD that runs the methods of the directory
-+-- again overflowed the stack
-+::method test_setmethod_endless_recursion
-+  do name over "SUPPLIER", "ALLITEMS"
-+    self~assertSame(11.1, self~recursionCode(name), name)
++::method test_get_replaces_file
++  file = .File~new("delMe.rxftp")
++  do contents over "new", "", copies("0123456789", 10000)
++    .File~writeChars(file, "old contents", "Replace")
++    self~assertEquals(0, self~download("150 here it comes", contents))
++    self~assertSame(contents, .File~readChars(file))
++    file~delete
++    self~assertEquals(0, self~download("150 here it comes", contents))
++    self~assertSame(contents, .File~readChars(file))
 +  end
 +
-+::method recursionCode private
-+  use strict arg name
-+  d = .directory~new
-+  d~setMethod("AGAIN", .directory~method(name))
-+  signal on syntax
-+  d~again
-+  return "no error"
-+  syntax:
-+  return condition("o")~code
++-- an FTP server for one session and passive downloads
++::class rxftpTestServer
++::method init
++  expose door answer contents
++  use strict arg answer, contents
++  door = self~listen
++  self~serve
 +
++::method address
++  expose door
++  return "127.0.0.1:"door~getSockName~port
 +
- 
- 
- 
-Index: ooRexx/extensions/rxregexp/rxregexp.testGroup
-===================================================================
---- ooRexx/extensions/rxregexp/rxregexp.testGroup
-+++ ooRexx/extensions/rxregexp/rxregexp.testGroup
-@@ -879,6 +879,38 @@ return testResult
-   return condition("o")~code
- 
- 
-+-- a pattern with very many open parentheses, or alternatives, overflowed the
-+-- stack
-+::method test_deep_nesting
-+  p = .RegularExpression~new
-+  self~assertSame(0, p~parse("("~copies(1000) || "a" || ")"~copies(1000)))
-+  self~assertTrue(p~match("a"))
-+  self~assertFalse(p~match("b"))
-+  self~assertSame(7, p~parse("("~copies(1001) || "a" || ")"~copies(1001)))
-+  self~assertSame(7, p~parse("("~copies(100000) || "a" || ")"~copies(100000)))
-+  -- only the depth counts, not the number of parentheses
-+  self~assertSame(0, p~parse("(a)"~copies(2000)))
-+  self~assertTrue(p~match("a"~copies(2000)))
++::method listen private
++  door = .Socket~new
++  door~bind(.InetAddress~new("127.0.0.1", 0))
++  door~listen(1)
++  return door
 +
-+::method test_deep_nesting_init
-+  self~expectSyntax(38.0)
-+  .RegularExpression~new("("~copies(1001) || "a" || ")"~copies(1001))
-+
-+::method test_many_alternatives
-+  p = .RegularExpression~new
-+  self~assertSame(0, p~parse("ab|"~copies(1000000)"cd"))
-+  self~assertTrue(p~match("ab"))
-+  self~assertTrue(p~match("cd"))
-+  self~assertFalse(p~match("ac"))
-+  self~assertSame(0, p~parse("x(a|bc|(d|e)*|f+)y|z"))
-+  do s over .array~of("xay", "xbcy", "xy", "xdedy", "xffy", "z")
-+    self~assertTrue(p~match(s), s)
++::method serve unguarded
++  expose door answer contents
++  reply
++  client = .StreamSocket~new(door~accept)
++  client~lineOut("220 ready")
++  do until verb == "QUIT"
++    line = client~lineIn
++    if client~state \== "READY" then leave
++    parse var line verb .
++    select case verb
++      when "PASV" then do
++        data = self~listen
++        port = data~getSockName~port
++        client~lineOut("227 ok (127,0,0,1,"port % 256","port // 256")")
++      end
++      when "RETR" then do
++        client~lineOut(answer)
++        peer = data~accept
++        if answer~left(1) = 1 then do
++          rest = contents
++          do while rest \== ""
++            rest = rest~substr(peer~send(rest) + 1)
++          end
++        end
++        peer~close
++        data~close
++        if answer~left(1) = 1 then client~lineOut("226 done")
++      end
++      otherwise client~lineOut("200 ok")
++    end
 +  end
-+  do s over .array~of("x", "xaby", "xfdy", "xz", "zz", "")
-+    self~assertFalse(p~match(s), s)
-+  end
-+
-+
- ::class RegularExpressionNoInit subclass RegularExpression
- ::method init                          -- on purpose, no init:super
- 
++  client~close
++  door~close

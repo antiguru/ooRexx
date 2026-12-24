@@ -1,477 +1,1681 @@
-Index: interpreter/classes/DirectoryClass.cpp
+Index: common/platform/unix/SysFile.cpp
 ===================================================================
---- interpreter/classes/DirectoryClass.cpp
-+++ interpreter/classes/DirectoryClass.cpp
-@@ -416,8 +416,8 @@ RexxInternalObject *DirectoryClass::getI
-                 MethodClass *method = (MethodClass *)iterator.value();
-                 ProtectedObject v;
-                 method->run(ActivityManager::currentActivity, this, name, NULL, 0, v);
--                // got a match?
--                if (target->equalValue(v))
-+                // got a match?  (the method might not return a value)
-+                if (!v.isNull() && target->equalValue(v))
-                 {
-                     return name;      // the name is the index
-                 }
-Index: interpreter/classes/ObjectClass.cpp
-===================================================================
---- interpreter/classes/ObjectClass.cpp
-+++ interpreter/classes/ObjectClass.cpp
-@@ -190,6 +190,11 @@ bool RexxInternalObject::isEqual(RexxInt
-     {
-         ProtectedObject result;
-         ((RexxObject *)this)->sendMessage(GlobalNames::STRICT_EQUAL, (RexxObject *)other, result);
-+        // the result is required
-+        if (result.isNull())
-+        {
-+            reportException(Error_No_result_object_message, GlobalNames::STRICT_EQUAL);
-+        }
-         return result->truthValue(Error_Logical_value_method);
-     }
- }
-Index: interpreter/classes/StringClass.cpp
-===================================================================
---- interpreter/classes/StringClass.cpp
-+++ interpreter/classes/StringClass.cpp
-@@ -646,7 +646,13 @@ bool RexxString::isEqual(RexxInternalObj
-     if (!isBaseClass())
-     {
-         ProtectedObject result;
--        return sendMessage(GlobalNames::STRICT_EQUAL, (RexxObject *)otherObj, result)->truthValue(Error_Logical_value_method);
-+        sendMessage(GlobalNames::STRICT_EQUAL, (RexxObject *)otherObj, result);
-+        // the result is required
-+        if (result.isNull())
-+        {
-+            reportException(Error_No_result_object_message, GlobalNames::STRICT_EQUAL);
-+        }
-+        return result->truthValue(Error_Logical_value_method);
+--- common/platform/unix/SysFile.cpp	(revision 14350)
++++ common/platform/unix/SysFile.cpp	(working copy)
+@@ -287,10 +287,12 @@
+         return true;
      }
  
-     if (otherObj == TheNilObject)        // strings never compare equal to the NIL object
-Index: interpreter/classes/SupplierClass.cpp
-===================================================================
---- interpreter/classes/SupplierClass.cpp
-+++ interpreter/classes/SupplierClass.cpp
-@@ -169,7 +169,13 @@ bool SupplierClass::loopAvailable()
-     else
+-    // if we're buffering, make sure the buffers are flushed
+-    if (buffered)
++    // if we're buffering, make sure the buffers are flushed.  We close the
++    // file even if that fails, but the caller needs to know about lost data
++    int flushError = 0;
++    if (buffered && !flush())
      {
-         ProtectedObject p;
--        return sendMessage(GlobalNames::AVAILABLE, p)->truthValue(Error_Logical_value_supplier);
-+        sendMessage(GlobalNames::AVAILABLE, p);
-+        // the result is required
-+        if (p.isNull())
-+        {
-+            reportException(Error_No_result_object_message, GlobalNames::AVAILABLE);
-+        }
-+        return p->truthValue(Error_Logical_value_supplier);
+-        flush();
++        flushError = errInfo;
      }
+     // free out storage areas first
+     if (filename != NULL)
+@@ -319,6 +321,12 @@
+     // always clear this on a close
+     fileHandle = -1;
+ 
++    // the data still in the buffer is lost
++    if (flushError != 0)
++    {
++        errInfo = flushError;
++        return false;
++    }
+     return true;
  }
  
-Index: interpreter/classes/ObjectClass.cpp
-===================================================================
---- interpreter/classes/ObjectClass.cpp
-+++ interpreter/classes/ObjectClass.cpp
-@@ -2698,6 +2698,14 @@ RexxObject *RexxObject::newRexx(RexxObje
-     // any methods on this object from this method.
-     RexxClass *classThis = (RexxClass *)this;
- 
-+    // the built-in classes with instances of their own kind have their own
-+    // NEW method.  A message with a scope override can bypass it, but the
-+    // plain object created here can't be an instance of one of them.
-+    if (classThis->getInstanceBehaviour()->getClassType() != T_Object)
-+    {
-+        reportException(Error_Unsupported_new_method, classThis->getId());
-+    }
-+
-     RexxObject *newObj =  new RexxObject;
-     ProtectedObject p(newObj);
- 
-Index: interpreter/behaviour/RexxBehaviour.cpp
-===================================================================
---- interpreter/behaviour/RexxBehaviour.cpp
-+++ interpreter/behaviour/RexxBehaviour.cpp
-@@ -269,7 +269,7 @@ MethodClass *RexxBehaviour::defineMethod
-     // we're doing this during an image build, so make sure we use the interned string name.
-     RexxString *n = memoryObject.getUpperGlobalName(name);
-     // create a method object using the resolved method pointer.
--    MethodClass *method = new MethodClass(n, CPPCode::resolveExportedMethod(name, entryPoint, arguments, entryPointName));
-+    MethodClass *method = new MethodClass(n, CPPCode::resolveExportedMethod(name, entryPoint, arguments, entryPointName, getClassType()));
-     // now add this to the method dictionary, ensuring it is the only method by this name.
-     replaceMethod(n, method);
-     // we need the created method object if adding modifiers after creation.
-Index: interpreter/execution/CPPCode.cpp
-===================================================================
---- interpreter/execution/CPPCode.cpp
-+++ interpreter/execution/CPPCode.cpp
-@@ -73,12 +73,14 @@ void *CPPCode::operator new(size_t size)
-  * @param index    The index of the method used to restore unflattened internal method.
-  * @param entry    The entry point address.
-  * @param argcount The number of arguments this method expects.
-+ * @param type     The type of the class this method is defined for.
-  */
--CPPCode::CPPCode(size_t index, PCPPM entry, size_t argcount)
-+CPPCode::CPPCode(size_t index, PCPPM entry, size_t argcount, ClassTypeCode type)
- {
-     methodIndex = (uint16_t)index;
-     cppEntry = entry;
-     argumentCount = (uint16_t)argcount;
-+    receiverType = (uint16_t)type;
- }
- 
- 
-@@ -123,6 +125,55 @@ void CPPCode::liveGeneral(MarkReason rea
- 
- 
- /**
-+ * Test if this method can run on an object of another type than the
-+ * one it is defined for.  A method of a built-in class accesses the
-+ * C++ object directly, so the receiver has to be an object of that
-+ * class, or of one with the same C++ layout.  Any other object can
-+ * get here with a method object (DEFINE, SETMETHOD, ENHANCED or RUN).
-+ *
-+ * @param receiver The object the method is to run on.
-+ *
-+ * @return true if the method can access the receiver, false otherwise.
-+ */
-+bool CPPCode::isValidReceiver(RexxObject *receiver)
-+{
-+    size_t type = receiver->getObjectTypeNumber();
-+
-+    // the class objects have a type for each of the built-in classes (the
-+    // odd numbers), but all of them are RexxClass objects.
-+    if (receiverType == T_Class || (receiverType <= T_Last_Exported_Class && receiverType % 2 == 1))
-+    {
-+        return type == T_Class || (type <= T_Last_Exported_Class && type % 2 == 1);
-+    }
-+
-+    switch (receiverType)
-+    {
-+        // a queue is an array
-+        case T_Array:
-+        case T_Queue:
-+            return type == T_Array || type == T_Queue;
-+
-+        // the methods of a string table need contents with string indexes
-+        case T_StringTable:
-+            return type == T_Directory;
-+
-+        // these inherit methods from each other, or are inherited by the
-+        // string table and the directory
-+        case T_IdentityTable:
-+        case T_Table:
-+        case T_Set:
-+        case T_Relation:
-+        case T_Bag:
-+            return type == T_IdentityTable || type == T_Table || type == T_StringTable || type == T_Set ||
-+                type == T_Relation || type == T_Bag || type == T_Directory;
-+
-+        default:
-+            return false;
-+    }
-+}
-+
-+
-+/**
-  * Run (or call) a CPPMethod.
-  *
-  * @param activity The activity we're running under.
-@@ -138,6 +189,12 @@ void CPPCode::run(Activity *activity, Me
-                   RexxObject **argPtr, size_t count, ProtectedObject &result)
- {
-     InternalActivationFrame frame(activity, messageName, receiver, method, argPtr, count);
-+    // the type of the receiver is nearly always the expected one, and the
-+    // methods of the Object class can run on anything
-+    if (receiver->getObjectType()->getClassType() != receiverType && receiverType != T_Object && !isValidReceiver(receiver))
-+    {
-+        reportException(Error_Execution_noinit, receiver);
-+    }
-     PCPPM methodEntry = this->cppEntry;  /* get the entry point               */
-     /* expecting an array?               */
-     /* expecting a pointer/count pair?   */
-@@ -1341,17 +1398,22 @@ PCPPM CPPCode::exportedMethods[] =
-  *               The method to wrapper
-  * @param argumentCount
-  *               The argument descriptor.
-+ * @param entryPointName
-+ *               The name of the entry point (used for error reporting)
-+ * @param receiverType
-+ *               The type of the class the method is defined for.
-  *
-  * @return A CPPCode object for the wrappered method.
-  */
--CPPCode *CPPCode::resolveExportedMethod(const char *name, PCPPM targetMethod, size_t argumentCount, const char *entryPointName)
-+CPPCode *CPPCode::resolveExportedMethod(const char *name, PCPPM targetMethod, size_t argumentCount, const char *entryPointName,
-+    ClassTypeCode receiverType)
- {
-     for (size_t i = 0; exportedMethods[i] != NULL; i++)
-     {
-         // found the one we need?  Wrap a CPPCode object around it
-         if (exportedMethods[i] == targetMethod)
+@@ -335,11 +343,17 @@
+         if (writeBuffered && bufferPosition > 0)
          {
--            return new CPPCode(i, targetMethod, argumentCount);
-+            return new CPPCode(i, targetMethod, argumentCount, receiverType);
+             // write this out...but if it fails, we need to bail
+-            ssize_t written = writeData(buffer, bufferPosition);
++            size_t partial;
++            ssize_t written = writeData(buffer, bufferPosition, &partial);
+             // did we have an error?
+             if (written <= 0)
+             {
+                 errInfo = errno;
++                // keep the data that did not get written, and only that, so
++                // that a later flush can write it
++                memmove(buffer, buffer + partial, bufferPosition - partial);
++                bufferPosition -= partial;
++                filePointer += partial;
+                 return false;
+             }
+             // update the real output position
+@@ -396,7 +410,10 @@
+         // do we have pending output in the buffer?
+         if (writeBuffered)
+         {
+-            flush();
++            if (!flush())
++            {
++                return false;
++            }
+             writeBuffered = false;
+             bufferPosition = 0;
+             bufferedInput = 0;
+@@ -507,10 +524,12 @@
+  *
+  * @param data   The data to write.
+  * @param length The data length.
++ * @param partial
++ *               If given, the number of bytes written before any error.
+  *
+  * @return The number of bytes written, or -1 on error
+  */
+-ssize_t SysFile::writeData(const char *data, size_t length)
++ssize_t SysFile::writeData(const char *data, size_t length, size_t *partial)
+ {
+     // anytime we write data to the stream, we invalidate our cached
+     // file size because it's likely no longer valid
+@@ -532,6 +551,10 @@
+         // write error?  bail out
+         if (justWritten <= 0)
+         {
++            if (partial != NULL)
++            {
++                *partial = bytesWritten;
++            }
+             return -1;
          }
+         length -= justWritten;
+@@ -538,6 +561,10 @@
+         bytesWritten += justWritten;
+         data += justWritten;
      }
++    if (partial != NULL)
++    {
++        *partial = bytesWritten;
++    }
+     return bytesWritten;
+ }
  
-Index: interpreter/execution/CPPCode.hpp
+@@ -554,6 +581,9 @@
+  */
+ bool SysFile::write(const char *data, size_t len, size_t &bytesWritten)
+ {
++    // nothing written yet, in case we have an error
++    bytesWritten = 0;
++
+     // writing zero bytes is a NOP
+     if (len == 0)
+     {
+@@ -591,7 +621,10 @@
+         if (len > bufferSize)
+         {
+             // flush an existing data from the buffer
+-            flush();
++            if (!flush())
++            {
++                return false;
++            }
+             // write this out directly
+             ssize_t written = writeData(data, len);
+             // oh, oh...got a problem
+@@ -607,7 +640,6 @@
+             return true;
+         }
+ 
+-        bytesWritten = len;
+         // ok, we have can fit in the buffer, but we might need to do this
+         // in chunks
+         while (len > 0)
+@@ -615,8 +647,17 @@
+             // is the buffer full?
+             if (bufferPosition == bufferSize)
+             {
+-                // flush the buffer now
+-                flush();
++                // flush the buffer now.  If that fails there is no room for
++                // the rest of the data
++                if (!flush())
++                {
++                    // take back what we have added, so that the program can
++                    // write the data again
++                    size_t added = bytesWritten < bufferPosition ? bytesWritten : bufferPosition;
++                    bufferPosition -= added;
++                    bytesWritten -= added;
++                    return false;
++                }
+             }
+ 
+             // append to the buffer
+@@ -626,6 +667,7 @@
+             bufferPosition += blocksize;
+             data += blocksize;
+             len -= blocksize;
++            bytesWritten += blocksize;
+         }
+         return true;
+     }
+@@ -728,6 +770,11 @@
+         bytesWritten += termlen;
+         return true;
+     }
++    // no line end: take back the line too, if it is still in the buffer
++    if (buffered && writeBuffered)
++    {
++        bufferPosition -= len < bufferPosition ? len : bufferPosition;
++    }
+     return false;
+ }
+ 
+@@ -913,7 +960,10 @@
+ bool SysFile::seekForwardLines(int64_t startPosition, int64_t &lineCount, int64_t &endPosition)
+ {
+     // make sure we flush any output data
+-    flush();
++    if (!flush())
++    {
++        return false;
++    }
+ 
+     // get a buffer for searching
+     char *buffer = (char *)malloc(LINE_POSITIONING_BUFFER);
+@@ -995,7 +1045,10 @@
+     if (writeBuffered)
+     {
+         // flush any pending data
+-        flush();
++        if (!flush())
++        {
++            return false;
++        }
+         // reset all buffer pointers
+         writeBuffered = false;
+         bufferPosition = 0;
+Index: common/platform/unix/SysFile.hpp
 ===================================================================
---- interpreter/execution/CPPCode.hpp
-+++ interpreter/execution/CPPCode.hpp
-@@ -56,7 +56,7 @@ public:
-     void *operator new(size_t);
-     inline void operator delete(void *) { }
- 
--    CPPCode(size_t, PCPPM, size_t);
-+    CPPCode(size_t, PCPPM, size_t, ClassTypeCode);
-     inline CPPCode(RESTORETYPE restoreType) { ; };
- 
-     void live(size_t mark) override;
-@@ -64,14 +64,18 @@ public:
- 
-     void run(Activity *, MethodClass *, RexxObject *, RexxString *, RexxObject **, size_t, ProtectedObject &) override;
- 
--    static CPPCode *resolveExportedMethod(const char *name, PCPPM targetMethod, size_t argcount, const char* entryPointName);
-+    static CPPCode *resolveExportedMethod(const char *name, PCPPM targetMethod, size_t argcount, const char* entryPointName,
-+        ClassTypeCode receiverType = T_Object);
-     // The table of exported methods.
-     static PCPPM exportedMethods[];
+--- common/platform/unix/SysFile.hpp	(revision 14350)
++++ common/platform/unix/SysFile.hpp	(working copy)
+@@ -143,7 +143,7 @@
  
  protected:
+     void   getStreamTypeInfo();
+-    ssize_t writeData(const char *data, size_t length);
++    ssize_t writeData(const char *data, size_t length, size_t *partial = NULL);
  
-+    bool isValidReceiver(RexxObject *receiver);
-+
-     uint16_t   methodIndex;           // kernel method number
-     uint16_t   argumentCount;         // argument count
-+    uint16_t   receiverType;          // type of the class the method was defined for
-     PCPPM      cppEntry;              // C++ Method entry point.
- };
- 
-Index: interpreter/execution/RexxActivation.cpp
+     int    fileHandle;      // separate file handle
+     int    errInfo;         // last error info
+Index: common/platform/windows/SysFile.cpp
 ===================================================================
---- interpreter/execution/RexxActivation.cpp
-+++ interpreter/execution/RexxActivation.cpp
-@@ -6118,8 +6118,10 @@ void RexxActivation::closeStreams()
-             // the interpreter itself would pop this frame twice.  And every
-             // stream is closed, so that the data of the others is not lost;
-             // the first error is raised once they all are, unless this
--            // activation is being unwound by another error (it has not
--            // RETURNED): that one is the error to report.
-+            // activation is being unwound by another condition: that one is
-+            // the one to report.  An activation that is being unwound has not
-+            // RETURNED, or, after a RAISE that a caller traps, has already
-+            // been popped from the activation stack.
-             settings.streams = OREF_NULL;
-             Protected<DirectoryClass> failure;
-             for (HashContents::TableIterator iterator = streams->iterator(); iterator.isAvailable(); iterator.next())
-@@ -6132,7 +6134,7 @@ void RexxActivation::closeStreams()
-                     failure = dispatcher.getCondition();
-                 }
-             }
--            if (!failure.isNull() && executionState == RETURNED)
-+            if (!failure.isNull() && executionState == RETURNED && activity->getTopStackFrame() == this)
+--- common/platform/windows/SysFile.cpp	(revision 14350)
++++ common/platform/windows/SysFile.cpp	(working copy)
+@@ -268,10 +268,12 @@
+         return true;
+     }
+ 
+-    // if we're buffering, make sure the buffers are flushed
+-    if (buffered)
++    // if we're buffering, make sure the buffers are flushed.  We close the
++    // file even if that fails, but the caller needs to know about lost data
++    int flushError = 0;
++    if (buffered && !flush())
+     {
+-        flush();
++        flushError = errInfo;
+     }
+     // free out storage areas first
+     if (filename != NULL)
+@@ -300,6 +302,12 @@
+     // always clear this on a close
+     fileHandle = -1;
+ 
++    // the data still in the buffer is lost
++    if (flushError != 0)
++    {
++        errInfo = flushError;
++        return false;
++    }
+     return true;
+ }
+ 
+@@ -316,11 +324,17 @@
+         if (writeBuffered && bufferPosition > 0)
+         {
+             // write this out...but if it fails, we need to bail
+-            ssize_t written = writeData(buffer, bufferPosition);
++            size_t partial;
++            ssize_t written = writeData(buffer, bufferPosition, &partial);
+             // did we have an error?
+             if (written <= 0)
              {
-                 activity->raiseConditionObject(failure);
+                 errInfo = errno;
++                // keep the data that did not get written, and only that, so
++                // that a later flush can write it
++                memmove(buffer, buffer + partial, bufferPosition - partial);
++                bufferPosition -= partial;
++                filePointer += partial;
+                 return false;
              }
-Index: interpreter/classes/DirectoryClass.cpp
+             // update the real output position
+@@ -377,7 +391,10 @@
+         // do we have pending output in the buffer?
+         if (writeBuffered)
+         {
+-            flush();
++            if (!flush())
++            {
++                return false;
++            }
+             writeBuffered = false;
+             bufferPosition = 0;
+             bufferedInput = 0;
+@@ -485,10 +502,12 @@
+  *
+  * @param data   The data to write.
+  * @param length The data length.
++ * @param partial
++ *               If given, the number of bytes written before any error.
+  *
+  * @return The number of bytes written, or -1 on error
+  */
+-ssize_t SysFile::writeData(const char *data, size_t length)
++ssize_t SysFile::writeData(const char *data, size_t length, size_t *partial)
+ {
+     // anytime we write data to the stream, we invalidate our cached
+     // file size because it's likely no longer valid
+@@ -510,6 +529,10 @@
+         // write error?  bail out
+         if (justWritten <= 0)
+         {
++            if (partial != NULL)
++            {
++                *partial = bytesWritten;
++            }
+             return -1;
+         }
+         length -= justWritten;
+@@ -516,6 +539,10 @@
+         bytesWritten += justWritten;
+         data += justWritten;
+     }
++    if (partial != NULL)
++    {
++        *partial = bytesWritten;
++    }
+     return bytesWritten;
+ }
+ 
+@@ -532,6 +559,9 @@
+  */
+ bool SysFile::write(const char *data, size_t len, size_t &bytesWritten)
+ {
++    // nothing written yet, in case we have an error
++    bytesWritten = 0;
++
+     // writing zero bytes is a NOP
+     if (len == 0)
+     {
+@@ -569,7 +599,10 @@
+         if (len > bufferSize)
+         {
+             // flush an existing data from the buffer
+-            flush();
++            if (!flush())
++            {
++                return false;
++            }
+             // write this out directly
+             ssize_t written = writeData(data, len);
+             // oh, oh...got a problem
+@@ -585,7 +618,6 @@
+             return true;
+         }
+ 
+-        bytesWritten = len;
+         // ok, we have can fit in the buffer, but we might need to do this
+         // in chunks
+         while (len > 0)
+@@ -593,8 +625,17 @@
+             // is the buffer full?
+             if (bufferPosition == bufferSize)
+             {
+-                // flush the buffer now
+-                flush();
++                // flush the buffer now.  If that fails there is no room for
++                // the rest of the data
++                if (!flush())
++                {
++                    // take back what we have added, so that the program can
++                    // write the data again
++                    size_t added = bytesWritten < bufferPosition ? bytesWritten : bufferPosition;
++                    bufferPosition -= added;
++                    bytesWritten -= added;
++                    return false;
++                }
+             }
+ 
+             // append to the buffer
+@@ -604,6 +645,7 @@
+             bufferPosition += blocksize;
+             data += blocksize;
+             len -= blocksize;
++            bytesWritten += blocksize;
+         }
+         return true;
+     }
+@@ -696,6 +738,11 @@
+         bytesWritten += termlen;
+         return true;
+     }
++    // no line end: take back the line too, if it is still in the buffer
++    if (buffered && writeBuffered)
++    {
++        bufferPosition -= len < bufferPosition ? len : bufferPosition;
++    }
+     return false;
+ }
+ 
+@@ -881,7 +928,10 @@
+ bool SysFile::seekForwardLines(int64_t startPosition, int64_t &lineCount, int64_t &endPosition)
+ {
+     // make sure we flush any output data
+-    flush();
++    if (!flush())
++    {
++        return false;
++    }
+ 
+     // get a buffer for searching
+     char *buffer = (char *)malloc(LINE_POSITIONING_BUFFER);
+@@ -963,7 +1013,10 @@
+     if (writeBuffered)
+     {
+         // flush any pending data
+-        flush();
++        if (!flush())
++        {
++            return false;
++        }
+         // reset all buffer pointers
+         writeBuffered = false;
+         bufferPosition = 0;
+Index: common/platform/windows/SysFile.hpp
 ===================================================================
---- interpreter/classes/DirectoryClass.cpp
-+++ interpreter/classes/DirectoryClass.cpp
-@@ -182,6 +182,26 @@ size_t DirectoryClass::items()
+--- common/platform/windows/SysFile.hpp	(revision 14350)
++++ common/platform/windows/SysFile.hpp	(working copy)
+@@ -135,7 +135,7 @@
+ 
+ protected:
+     void   getStreamTypeInfo();
+-    ssize_t writeData(const char *data, size_t length);
++    ssize_t writeData(const char *data, size_t length, size_t *partial = NULL);
+     int    readBlock(void *data, unsigned int length);
+ 
+     int    fileHandle;      // separate file handle
+Index: interpreter/streamLibrary/StreamNative.cpp
+===================================================================
+--- interpreter/streamLibrary/StreamNative.cpp	(revision 14350)
++++ interpreter/streamLibrary/StreamNative.cpp	(working copy)
+@@ -496,22 +496,31 @@
+  *
+  * This raises a NOTREADY condition if any errors occur on the
+  * close.
++ *
++ * @param errorString
++ *               The result of a failed close is the string ERROR:n, not
++ *               the default result.
+  */
+-void StreamInfo::close()
++void StreamInfo::close(bool errorString)
+ {
+     // do the stream close
+     bool closed = fileInfo.close();
+     // free our data buffer
+     freeBuffer();
++    // no longer open for business, even if there was an error
++    isopen = false;
++    state = StreamUnknown;
+     // and raise a NOTREADY condition if anything went amiss
+     if (!closed)
+     {
+-        defaultResult = context->WholeNumberToObject(HOST_ERRNO(fileInfo.errorInfo()));
++        if (errorString)
++        {
++            char work[30];
++            snprintf(work, sizeof(work), "ERROR:%d", HOST_ERRNO(fileInfo.errorInfo()));
++            defaultResult = context->NewStringFromAsciiz(work);
++        }
+         notreadyError();
+     }
+-    // no longer open for business
+-    isopen = false;
+-    state = StreamUnknown;
  }
  
  /**
-+ * Run a method set with SETMETHOD, using the directory as the
-+ * receiver.
-+ *
-+ * @param method    The method to run.
-+ * @param name      The name the method is run under.
-+ * @param arguments The method arguments.
-+ * @param count     The count of arguments.
-+ * @param result    A protected object for returning a result.
-+ */
-+void DirectoryClass::runMethod(MethodClass *method, RexxString *name, RexxObject **arguments, size_t count, ProtectedObject &result)
-+{
-+    // the method can be a native one that runs the methods of the
-+    // directory again (SUPPLIER, for example), and then there is no
-+    // message send in between to check the stack space
-+    ActivityManager::currentActivity.load()->checkStackSpace();
-+    method->run(ActivityManager::currentActivity, this, name, arguments, count, result);
-+}
-+
-+
-+/**
-  *
-  * Create a supplier for a directory, including the results of all
-  * of the SETMETHOD methods as values
-@@ -210,7 +230,7 @@ SupplierClass *DirectoryClass::supplier(
- 
-             ProtectedObject v;
-             // run the method, using the directory as the receiver
--            method->run(ActivityManager::currentActivity, this, name, NULL, 0, v);
-+            runMethod(method, name, NULL, 0, v);
- 
-             indexes->append(name);
-             values->append(v);
-@@ -266,7 +286,7 @@ ArrayClass *DirectoryClass::allItems()
- 
-             ProtectedObject v;
-             // run the method, using the directory as the receiver
--            method->run(ActivityManager::currentActivity, this, name, NULL, 0, v);
-+            runMethod(method, name, NULL, 0, v);
- 
-             itemArray->append(v);
-         }
-@@ -415,7 +435,7 @@ RexxInternalObject *DirectoryClass::getI
-                 RexxString *name = (RexxString *)iterator.index();
-                 MethodClass *method = (MethodClass *)iterator.value();
-                 ProtectedObject v;
--                method->run(ActivityManager::currentActivity, this, name, NULL, 0, v);
-+                runMethod(method, name, NULL, 0, v);
-                 // got a match?  (the method might not return a value)
-                 if (!v.isNull() && target->equalValue(v))
-                 {
-@@ -576,7 +596,7 @@ RexxInternalObject *DirectoryClass::meth
-         if (method != OREF_NULL)
-         {
-             ProtectedObject v;
--            method->run(ActivityManager::currentActivity, this, (RexxString *)index, NULL, 0, v);
-+            runMethod(method, (RexxString *)index, NULL, 0, v);
-             return v;
- 
-         }
-@@ -598,7 +618,7 @@ RexxInternalObject *DirectoryClass::unkn
-     if (unknownMethod != OREF_NULL)
-     {
-         ProtectedObject v;
--        unknownMethod->run(ActivityManager::currentActivity, this, GlobalNames::UNKNOWN, (RexxObject **)&index, 1, v);
-+        runMethod(unknownMethod, GlobalNames::UNKNOWN, (RexxObject **)&index, 1, v);
-         return v;
+@@ -2180,7 +2189,7 @@
+         return "";                        /* return empty string               */
      }
-     return OREF_NULL;
-Index: interpreter/classes/DirectoryClass.hpp
-===================================================================
---- interpreter/classes/DirectoryClass.hpp
-+++ interpreter/classes/DirectoryClass.hpp
-@@ -87,6 +87,7 @@ class DirectoryClass : public StringHash
-     // some private helper methods.
-     RexxInternalObject *methodTableValue(RexxInternalObject *index);
-     RexxInternalObject *unknownValue(RexxInternalObject *index);
-+    void runMethod(MethodClass *method, RexxString *name, RexxObject **arguments, size_t count, ProtectedObject &result);
  
-     StringTable *methodTable;            // table of added methods
-     MethodClass *unknownMethod;          // unknown method entry
-Index: extensions/rxregexp/automaton.cpp
-===================================================================
---- extensions/rxregexp/automaton.cpp
-+++ extensions/rxregexp/automaton.cpp
-@@ -51,7 +51,7 @@
- 
- // constructor: initialize automaton
- automaton::automaton() : ch(NULL), next1(NULL), next2(NULL), final(-1), regexp(NULL),
--                         setArray(NULL), setSize(0), size(16), freeState(1), currentPos(0), minimal(false)
-+                         setArray(NULL), setSize(0), size(16), freeState(1), currentPos(0), nesting(0), minimal(false)
- {
-     int bytes = sizeof(int)*size;
- 
-@@ -205,6 +205,7 @@ int automaton::parse(const char *regexp)
-     int temp;
-     this->regexp = regexp;
-     currentPos = 0;
-+    nesting    = 0;
-     freeState  = 1;
-     memset(ch,    0x00, sizeof(int)*size);
-     memset(next1, 0x00, sizeof(int)*size);
-@@ -341,21 +342,37 @@ int automaton::expression()
-     // state, and it is left by going to the state that follows its last
-     // one.  So a part needs no patching when another one follows it.
-     int start = freeState;
-+    // the last of the jump states (see below), 0 if there is none
-+    int lastJump = 0;
- 
-     term();
--    // is the current character an 'or' operator?
--    if (regexp[currentPos] == '|')
-+    // is the current character an 'or' operator?  The right expression is
-+    // built in this loop, not by a recursive call: a pattern can have any
-+    // number of alternatives.
-+    int left = start;
-+    while (regexp[currentPos] == '|')
-     {
-         currentPos++;
-         // the left term moves up one state, to make room for the entry
-         // state, which goes to either term
--        insertStateAt(start);
--        // after the left term, jump over the right expression
-+        insertStateAt(left);
-+        // after the left term, jump over the right expression.  Where that
-+        // one ends is not known yet: until then, the jump states are
-+        // chained, each one to the one before it
-         int jump = freeState++;
-+        setState(jump, EPSILON, lastJump, lastJump);
-+        lastJump = jump;
-         int right = freeState;
--        expression();
--        setState(start, EPSILON, start + 1, right);
--        setState(jump, EPSILON, freeState, freeState);
-+        setState(left, EPSILON, left + 1, right);
-+        term();
-+        left = right;
-+    }
-+    // all the jumps go to the state that follows the whole expression
-+    while (lastJump != 0)
-+    {
-+        int previous = next1[lastJump];
-+        setState(lastJump, EPSILON, freeState, freeState);
-+        lastJump = previous;
-     }
-     return start;
+-    close();                            /* go close the stream               */
++    close(true);                        /* go close the stream               */
+     return "READY:";                    /* return the success indicator      */
  }
-@@ -433,9 +450,13 @@ int automaton::factor()
-             // an expression in parenthesis
-         case '(':
-             currentPos++;              // step over "("
-+            // expression() is called recursively here: the depth is
-+            // limited, or a pattern could overflow the stack
-+            if (++nesting > MAX_NESTING) throw E_NESTING_TOO_DEEP;
-             // an expression is entered through its first state and left
-             // by going to the state that follows it, as any factor
-             expression();
-+            nesting--;
-             if (regexp[currentPos] == ')') currentPos++;
-             else throw E_MISSING_PAREN_CLOSE;
-             break;
-Index: extensions/rxregexp/automaton.hpp
-===================================================================
---- extensions/rxregexp/automaton.hpp
-+++ extensions/rxregexp/automaton.hpp
-@@ -64,6 +64,9 @@ class automaton {
-     bool getMinimal() { return minimal; }
  
-   private:
-+    // the deepest nesting of parentheses that parse() accepts
-+    static const int MAX_NESTING = 1000;
+@@ -2313,7 +2322,7 @@
+     // if already open, make sure we close this
+     if (isopen)
+     {
+-        close();
++        close(true);
+     }
+ 
+     // we sorted out the characteristics of this during the init.  Make
+Index: interpreter/streamLibrary/StreamNative.hpp
+===================================================================
+--- interpreter/streamLibrary/StreamNative.hpp	(revision 14350)
++++ interpreter/streamLibrary/StreamNative.hpp	(working copy)
+@@ -95,7 +95,7 @@
+     void  eof();
+     void  checkEof();
+     void  checkStreamType();
+-    void  close();
++    void  close(bool errorString = false);
+     const char *openStd(const char *options);
+     const char *handleOpen(const char *options);
+     void  resetFields();
+Index: interpreter/RexxClasses/StreamClasses.orx
+===================================================================
+--- interpreter/RexxClasses/StreamClasses.orx	(revision 14350)
++++ interpreter/RexxClasses/StreamClasses.orx	(working copy)
+@@ -982,13 +982,20 @@
+   if pos = 0 then
+      raise syntax 88.916 array ("mode", "'A[ppend]' or 'R[eplace]'", mode)
+ 
++  -- get all the strings before we touch the file: an item without a string
++  -- value must not leave a replaced or partly written file behind
++  lines = .array~new
++  do o over collection
++     val = o~request("STRING")
++     if val~isNil then lines~append(o~string)
++                  else lines~append(val)
++  end
 +
-     // methods to parse a regular expression
-     int expression();
-     int term();
-@@ -93,6 +96,7 @@ class automaton {
-     int  size;      // number of states
-     int  freeState; // number of next free state
-     int  currentPos;// current position in parsing
-+    int  nesting;   // number of open parentheses in parsing
-     bool minimal;   // minimal matching?
- };
+   s=.stream~new(fileName)
+   s~open("WRITE" ("APPEND", "REPLACE")~at(pos))
+   signal on syntax
+-  do o over collection
+-     val = o~request("STRING")
+-     if val~isNil then s~lineOut(o~string)
+-                  else s~lineOut(val)
++  do line over lines
++     s~lineOut(line)
+   end
+   s~close
+   return
+@@ -1004,12 +1011,15 @@
+   if pos = 0 then
+      raise syntax 88.916 array ("mode", "'A[ppend]' or 'R[eplace]'", mode)
  
-Index: extensions/rxregexp/regexp.hpp
++  -- get the string before we touch the file: data without a string value must
++  -- not leave a replaced file behind
++  val = data~request("STRING")
++  if val~isNil then val = data~string
++
+   s=.stream~new(fileName)
+   s~open("WRITE" ("APPEND", "REPLACE")~at(pos))
+   signal on syntax
+-  val = data~request("STRING")
+-  if val~isNil then s~charOut(data~string)
+-               else s~charOut(val)
++  s~charOut(val)
+   s~close
+   return
+ syntax:
+Index: extensions/rxftp/rxftp.cls
 ===================================================================
---- extensions/rxregexp/regexp.hpp
-+++ extensions/rxregexp/regexp.hpp
-@@ -50,6 +50,7 @@
+--- extensions/rxftp/rxftp.cls	(revision 14350)
++++ extensions/rxftp/rxftp.cls	(working copy)
+@@ -97,6 +97,7 @@
+ ::method user       attribute private -- remote FTP host user name
+ ::method version    attribute private -- version of this class
+ ::method thrdstatus attribute private unguarded -- finish status of a thread
++::method accepted   attribute private unguarded -- .true/.false = download accepted/refused, .nil = not yet known
  
- // error definitions
- enum RE_ERROR { E_UNEXPECTED_SYMBOL = 1, E_MISSING_PAREN_CLOSE, E_ILLEGAL_SET,
--                E_UNEXPECTED_EOP, E_ILLEGAL_NUMBER, E_ILLEGAL_SYMBOLIC_NAME };
-+                E_UNEXPECTED_EOP, E_ILLEGAL_NUMBER, E_ILLEGAL_SYMBOLIC_NAME,
-+                E_NESTING_TOO_DEEP };
  
- #endif
+ /*----------------------------------------------------------------------------*/
+@@ -113,6 +114,7 @@
+ /* set the receive done flag to false */
+ self~rdone = .false
+ self~thrdstatus = ''
++self~accepted = .nil
+ 
+ /* get a socket */
+ self~debugsay('Getting a socket.')
+@@ -152,9 +154,12 @@
+ 
+ /* set up the local file if necessary */
+ if flocal <> .nil then do
++   /* only see if we can write it: the server can still refuse the download, */
++   /* and then the file must keep its contents                               */
+    floc = .stream~new(flocal)
+-   retc = floc~open('write replace')
+-   if retc <> 'READY:' then do
++   retc = floc~open('write append')
++   if retc = 'READY:' then floc~close()
++   else do
+       self~debugsay('Error opening local file.')
+       call SockShutDown self~dsock, 2
+       call SockClose self~dsock
+@@ -174,11 +179,24 @@
+    call SockShutDown self~dsock, 2
+    call SockClose self~dsock
+    self~dsock = 0
+-   if flocal <> .nil then floc~close()
+    self~rdone = .true
+    return
+    end
+ 
++/* the server's answer decides if we replace the local file */
++if flocal <> .nil then do
++   floc = self~replacelocal(flocal)
++   if floc = .nil then do
++      call SockShutDown ndsock, 2
++      call SockClose ndsock
++      call SockShutDown self~dsock, 2
++      call SockClose self~dsock
++      self~dsock = 0
++      self~rdone = .true
++      return
++      end
++   end
++
+ self~debugsay('Connected, receiving data.')
+ bytesrcvd = SockRecv(ndsock, 'resp', self~bufsize)
+ do while bytesrcvd > 0
+@@ -430,6 +448,7 @@
+ /* set the receive done flag to false */
+ self~rdone = .false
+ self~thrdstatus = ''
++self~accepted = .nil
+ 
+ /* get a socket */
+ self~debugsay('Getting a socket.')
+@@ -457,9 +476,12 @@
+ 
+ /* set up the local file if necessary */
+ if flocal <> .nil then do
++   /* only see if we can write it: the server can still refuse the download, */
++   /* and then the file must keep its contents                               */
+    floc = .stream~new(flocal)
+-   retc = floc~open('write replace')
+-   if retc <> 'READY:' then do
++   retc = floc~open('write append')
++   if retc = 'READY:' then floc~close()
++   else do
+       self~debugsay('Error opening local file.')
+       call SockShutDown self~dsock, 2
+       call SockClose self~dsock
+@@ -466,12 +488,24 @@
+       self~dsock = 0
+       return -1
+       end
+-   self~debugsay('Opened local file.')
+    end
+ maxbuf = 16384
+ 
+ reply 0
+ 
++/* the server's answer decides if we replace the local file */
++if flocal <> .nil then do
++   floc = self~replacelocal(flocal)
++   if floc = .nil then do
++      call SockShutDown self~dsock, 2
++      call SockClose self~dsock
++      self~dsock = 0
++      self~rdone = .true
++      return
++      end
++   self~debugsay('Opened local file.')
++   end
++
+ self~debugsay('Connected, recieving data.')
+ bytesrcvd = SockRecv(self~dsock, 'resp', self~bufsize)
+ do while bytesrcvd > 0
+@@ -513,6 +547,29 @@
+ 
+ 
+ /*----------------------------------------------------------------------------*/
++/* Method: replacelocal                                                       */
++/* Description: wait for the server's answer to the download command, then    */
++/*              open the local file; .nil if refused or if the open fails     */
++/*----------------------------------------------------------------------------*/
++
++::method replacelocal private unguarded
++use arg flocal
++
++do while self~accepted = .nil
++   call SysSleep .01
++   end
++if self~accepted = .false then return .nil
++
++floc = .stream~new(flocal)
++if floc~open('write replace') <> 'READY:' then do
++   self~debugsay('Error opening local file.')
++   self~thrdstatus = '550'
++   return .nil
++   end
++return floc
++
++
++/*----------------------------------------------------------------------------*/
+ /* Method: pasvsend                                                           */
+ /* Description: passive send on the data port                                 */
+ /*----------------------------------------------------------------------------*/
+@@ -1171,6 +1228,7 @@
+ end
+ 
+ self~thrdstatus = ''
++existed = .file~new(flocal)~exists
+ 
+ /* change transfer type if necessary */
+ if tmptype <> self~ascii then do
+@@ -1233,7 +1291,10 @@
+ /* perform transaction */
+ retc = self~transactsock('RETR' fremote, '150')
+ self~debugsay(self~cmdresponse[self~cmdresponse~items])
++self~accepted = (retc = .false)
+ if retc = .true then do
++   /* the check for write access can have made an empty file */
++   if existed = .false then call SysFileDelete flocal
+    self~response = .array~new()
+    self~debugsay('Error: RETR command to' self~rhost 'failed.')
+    self~ftperrno = 'FTPCOMMAND'
+Index: extensions/hostemu/cmdparse.cpp
+===================================================================
+--- extensions/hostemu/cmdparse.cpp	(revision 14350)
++++ extensions/hostemu/cmdparse.cpp	(working copy)
+@@ -1455,7 +1455,7 @@
+       /* if constant is not a numeric string we have an error */
+       if (isnumeric ((yyvsp[(2) - (3)].strval)))
+       {
+-         ExecIO_Options.lRcdCnt = atoi ((yyvsp[(2) - (3)].strval));
++         ExecIO_Options.lRcdCnt = strtol ((yyvsp[(2) - (3)].strval), NULL, 10);
+       }
+       else
+       {
+@@ -1525,7 +1525,7 @@
+       /* if constant is not a numeric string we have an error */
+       if (isnumeric ((yyvsp[(3) - (4)].strval)))
+       {
+-         ExecIO_Options.lStartRcd = atoi ((yyvsp[(3) - (4)].strval));
++         ExecIO_Options.lStartRcd = strtol ((yyvsp[(3) - (4)].strval), NULL, 10);
+       }
+       else
+       {
+@@ -1563,7 +1563,9 @@
+ 
+ /* Line 1455 of yacc.c  */
+ #line 201 "..\\..\\cmdparse.ypp"
+-    { ExecIO_Options.lDirection = 1; ;}
++    { /* SKIP wins, wherever it is given */
++                               if (ExecIO_Options.lDirection != 2)
++                                  ExecIO_Options.lDirection = 1; ;}
+     break;
+ 
+ 
+Index: extensions/hostemu/cmdparse.ypp
+===================================================================
+--- extensions/hostemu/cmdparse.ypp	(revision 14350)
++++ extensions/hostemu/cmdparse.ypp	(working copy)
+@@ -98,7 +98,7 @@
+       /* if constant is not a numeric string we have an error */
+       if (isnumeric ($2))
+       {
+-         ExecIO_Options.lRcdCnt = atoi ($2);
++         ExecIO_Options.lRcdCnt = strtol ($2, NULL, 10);
+       }
+       else
+       {
+@@ -132,7 +132,7 @@
+       /* if constant is not a numeric string we have an error */
+       if (isnumeric ($3))
+       {
+-         ExecIO_Options.lStartRcd = atoi ($3);
++         ExecIO_Options.lStartRcd = strtol ($3, NULL, 10);
+       }
+       else
+       {
+@@ -198,7 +198,9 @@
+ 
+ data :
+       FIFO
+-   |  LIFO                   { ExecIO_Options.lDirection = 1; }
++   |  LIFO                   { /* SKIP wins, wherever it is given */
++                               if (ExecIO_Options.lDirection != 2)
++                                  ExecIO_Options.lDirection = 1; }
+    |  stem
+    ;
+ 
+Index: extensions/hostemu/hostemu.h
+===================================================================
+--- extensions/hostemu/hostemu.h	(revision 14350)
++++ extensions/hostemu/hostemu.h	(working copy)
+@@ -86,6 +86,7 @@
+ #define ERR_EXECIO_EOF 2
+ #define ERR_EXECIO_BAD_PLIST 24
+ #define ERR_EXECIO_NO_STORAGE 41
++#define ERR_EXECIO_IO 100               // plus the error number
+ #define ERR_EXECIO_VAR_INVALID 2008
+ 
+ #define SYMTABLESIZE 15
+Index: extensions/hostemu/platform/unix/hostemu.cpp
+===================================================================
+--- extensions/hostemu/platform/unix/hostemu.cpp	(revision 14350)
++++ extensions/hostemu/platform/unix/hostemu.cpp	(working copy)
+@@ -40,6 +40,7 @@
+ #include <string.h>
+ #include <stdio.h>
+ #include <sys/types.h>
++#include <errno.h>
+ #include <unistd.h>
+ #include <pthread.h>
+ #include <rexx.h>
+@@ -113,10 +114,19 @@
+ static long queued(
+    void);                        /* No arguments                      */
+ static void push(
+-   char * pushstr,                  /* String to be pushed onto queue    */
++   PRXSTRING pushstr,            /* String to be pushed onto queue    */
+    long lOp);                    /* 0 = FIFO, 1 = LIFO                */
+-static char * pull(
+-   void);                        /* No arguments                      */
++static bool pull(
++   PRXSTRING item);              /* The pulled string                 */
++static bool WriteLine(
++   PRXSTRING line,               /* The line, can hold any character  */
++   FILE * pFile);                /* File to write to                  */
++static int ReadLine(
++   PRXSTRING line,               /* Buffer, extended as needed        */
++   size_t * size,                /* Allocated size of the buffer      */
++   FILE * pFile);                /* File to read from                 */
++static unsigned long WriteError(
++   FILE * pFile);                /* File the write failed on          */
+ 
+ /*--------------------------------------------------------------------*/
+ /*                                                                    */
+@@ -399,7 +409,7 @@
+    char *      Stem;             /* Stem variable name                */
+    char *      Index;            /* Stem index value (string)         */
+    RXSTRING rxVal;               /* Rexx stem variable value          */
+-   int      elements;
++   long     elements;
+ 
+    /* process request */
+    if (ExecIO_Options.lRcdCnt == 0)
+@@ -418,7 +428,7 @@
+       {
+         return ERR_EXECIO_VAR_INVALID; // Variable name supplied on STEM or VAR option was not valid
+       }
+-      elements = atoi(rxVal.strptr);
++      elements = strtol(rxVal.strptr, NULL, 10);
+       RexxFreeMemory(rxVal.strptr);
+       while (ExecIO_Options.lStartRcd <= elements) {
+          snprintf(Index, 32, "%ld", ExecIO_Options.lStartRcd);
+@@ -426,8 +436,12 @@
+          {
+            return ERR_EXECIO_VAR_INVALID; // Variable name supplied on STEM or VAR option was not valid
+          }
+-         fputs(rxVal.strptr, pll -> pFile);
+-         fputs("\n", pll -> pFile);
++         if (!WriteLine(&rxVal, pll -> pFile)) {
++            unsigned long rc = WriteError(pll -> pFile);
++            RexxFreeMemory(rxVal.strptr);
++            free(Stem);
++            return rc;
++            }
+          RexxFreeMemory(rxVal.strptr);
+          ExecIO_Options.lStartRcd++;
+          }
+@@ -440,13 +454,20 @@
+          {
+            return ERR_EXECIO_VAR_INVALID; // Variable name supplied on STEM or VAR option was not valid
+          }
+-         fputs(rxVal.strptr, pll -> pFile);
+-         fputs("\n", pll -> pFile);
++         if (!WriteLine(&rxVal, pll -> pFile)) {
++            unsigned long rc = WriteError(pll -> pFile);
++            RexxFreeMemory(rxVal.strptr);
++            free(Stem);
++            return rc;
++            }
+          RexxFreeMemory(rxVal.strptr);
+          ExecIO_Options.lStartRcd++;
+          }
+       }
+-   fflush (pll -> pFile);
++   free(Stem);
++   if (fflush (pll -> pFile) == EOF) {
++      return WriteError(pll -> pFile);
++      }
+ 
+    /* return with successful return code */
+    return 0;
+@@ -469,7 +490,7 @@
+    PLL pll)                      /* Pointer to file linked list item  */
+    {
+ 
+-   char * Item;                  /* Item pulled from the queue        */
++   RXSTRING Item;                /* Item pulled from the queue        */
+    long items;
+ 
+    /* process request */
+@@ -478,9 +499,8 @@
+       }
+    /* start at the proper place in the queue */
+    while (ExecIO_Options.lStartRcd > 1 && queued() > 0) {
+-      Item = pull();
+-      if (Item != NULL) {
+-         RexxFreeMemory(Item);
++      if (pull(&Item)) {
++         RexxFreeMemory(Item.strptr);
+          }
+       ExecIO_Options.lStartRcd--;
+       }
+@@ -488,11 +508,14 @@
+       /* process an "*" record count */
+       items = queued();
+       while (items > 0) {
+-         Item = pull();
+-         if (Item != NULL) {
+-            fputs(Item, pll -> pFile);
+-            fputs("\n", pll -> pFile);
+-            RexxFreeMemory(Item);
++         if (pull(&Item)) {
++            bool written = WriteLine(&Item, pll -> pFile);
++            unsigned long rc = written ? 0 : WriteError(pll -> pFile);
++            RexxFreeMemory(Item.strptr);
++            /* leave the other items in the queue */
++            if (!written) {
++               return rc;
++               }
+             }
+          else {
+             goto return_point;
+@@ -505,11 +528,14 @@
+       while (ExecIO_Options.lRcdCnt > 0) {
+          if (queued() == 0)
+             break;
+-         Item = pull();
+-         if (Item != NULL) {
+-            fputs(Item, pll -> pFile);
+-            fputs("\n", pll -> pFile);
+-            RexxFreeMemory(Item);
++         if (pull(&Item)) {
++            bool written = WriteLine(&Item, pll -> pFile);
++            unsigned long rc = written ? 0 : WriteError(pll -> pFile);
++            RexxFreeMemory(Item.strptr);
++            /* leave the other items in the queue */
++            if (!written) {
++               return rc;
++               }
+             }
+          else {
+             goto return_point;
+@@ -519,7 +545,9 @@
+       }
+ 
+    return_point:
+-   fflush (pll -> pFile);
++   if (fflush (pll -> pFile) == EOF) {
++      return WriteError(pll -> pFile);
++      }
+ 
+    /* return with successful return code */
+    return 0;
+@@ -545,6 +573,9 @@
+    char *   Stem;                /* Stem variable name                */
+    char *   Index;               /* Stem index value (string)         */
+    unsigned long ulRc = 0;       /* Return code                       */
++   RXSTRING line = {0, NULL};    /* The line read                     */
++   size_t size = 0;              /* Allocated size of its buffer      */
++   int state;                    /* ReadLine() return value           */
+    int i;
+ 
+    /* process request */
+@@ -553,11 +584,12 @@
+       return ERR_EXECIO_NO_STORAGE; // Insufficient free storage to load EXECIO
+       }
+ 
+-   // skip until we reach line number 'StartRcd'
+-   for (i = 1; i < ExecIO_Options.lStartRcd; i++)
++   // skip until we reach line number 'StartRcd', or the end of the file
++   for (long skip = 1; skip < ExecIO_Options.lStartRcd; skip++)
+    {
+-     char* ignore; // avoid warning: ignoring return value of 'char* fgets(char*, int, FILE*)'
+-     ignore = fgets(szInline, sizeof(szInline), pll -> pFile);
++      if (ReadLine(&line, &size, pll -> pFile) != 1) {
++         break;
++         }
+    }
+ 
+    strcpy(Stem, ExecIO_Options.aStem);
+@@ -566,42 +598,48 @@
+ 
+    if (ExecIO_Options.lRcdCnt == -1) {
+       /* process an "*" record count */
+-      while (fgets(szInline, sizeof (szInline), pll -> pFile)) {
+-         if (*(szInline + strlen(szInline) - 1) == '\n')
+-            *(szInline + strlen(szInline) - 1) = '\0';
++      while ((state = ReadLine(&line, &size, pll -> pFile)) == 1) {
+          i++;
+          snprintf(Index, 32, "%d", i);
+-         if (SetRexxVar(Stem, szInline, strlen(szInline)))
++         if (SetRexxVar(Stem, line.strptr, line.strlength))
+          {
++           free(line.strptr);
++           free(Stem);
+            return ERR_EXECIO_VAR_INVALID; // Variable name supplied on STEM or VAR option was not valid
+          }
+          }
++      if (state == -1) {
++         ulRc = ERR_EXECIO_NO_STORAGE; // Insufficient free storage to load EXECIO
++         }
+       }
+    else {
+       /* process a specific record count */
+       while (ExecIO_Options.lRcdCnt > 0) {
+-         if (fgets(szInline, sizeof(szInline), pll -> pFile)) {
+-            if (*(szInline + strlen(szInline) - 1) == '\n') {
+-               *(szInline + strlen(szInline) - 1) = '\0';
+-               }
++         state = ReadLine(&line, &size, pll -> pFile);
++         if (state == 1) {
+             i++;
+             snprintf(Index, 32, "%d", i);
+-            if (SetRexxVar(Stem, szInline, strlen(szInline)))
++            if (SetRexxVar(Stem, line.strptr, line.strlength))
+             {
++              free(line.strptr);
++              free(Stem);
+               return ERR_EXECIO_VAR_INVALID; // Variable name supplied on STEM or VAR option was not valid
+             }
+             }
+          else {
+-            ulRc = ERR_EXECIO_EOF; // EOF before specified number of lines were read
++            // EOF before specified number of lines were read
++            ulRc = state == -1 ? ERR_EXECIO_NO_STORAGE : ERR_EXECIO_EOF;
+             break;
+             }
+          ExecIO_Options.lRcdCnt--;
+          }
+       }
++   free(line.strptr);
+    snprintf(szInline, 32, "%d", i);
+    snprintf(Index, 32, "%d", 0);
+    if (SetRexxVar(Stem, szInline, strlen(szInline)))
+    {
++     free(Stem);
+      return ERR_EXECIO_VAR_INVALID; // Variable name supplied on STEM or VAR option was not valid
+    }
+    free(Stem);
+@@ -627,25 +665,25 @@
+    PLL pll)                      /* Pointer to file linked list item  */
+    {
+ 
+-   int i;
++   RXSTRING line = {0, NULL};    /* The line read                     */
++   size_t size = 0;              /* Allocated size of its buffer      */
++   int state = 1;                /* ReadLine() return value           */
+ 
+    /* process request */
+ 
+-   // skip until we reach line number 'StartRcd'
+-   for (i = 1; i < ExecIO_Options.lStartRcd; i++)
++   // skip until we reach line number 'StartRcd', or the end of the file
++   for (long skip = 1; skip < ExecIO_Options.lStartRcd; skip++)
+    {
+-     char* ignore; // avoid warning: ignoring return value of 'char* fgets(char*, int, FILE*)'
+-     ignore = fgets(szInline, sizeof(szInline), pll -> pFile);
++      if (ReadLine(&line, &size, pll -> pFile) != 1) {
++         break;
++         }
+    }
+ 
+    if (ExecIO_Options.lRcdCnt == -1) {
+       /* process an "*" record count */
+-      while (fgets (szInline, sizeof (szInline), pll -> pFile)) {
+-         if (*(szInline + strlen (szInline) - 1) == '\n') {
+-            *(szInline + strlen (szInline) - 1) = '\0';
+-            }
++      while ((state = ReadLine(&line, &size, pll -> pFile)) == 1) {
+          if (ExecIO_Options.lDirection != 2) {
+-            push (szInline, ExecIO_Options.lDirection);
++            push (&line, ExecIO_Options.lDirection);
+             }
+          }
+       }
+@@ -652,20 +690,24 @@
+    else {
+       /* process a specific record count */
+       while (ExecIO_Options.lRcdCnt > 0) {
+-         if (fgets (szInline, sizeof (szInline), pll -> pFile)) {
+-            if (*(szInline + strlen (szInline) - 1) == '\n') {
+-               *(szInline + strlen (szInline) - 1) = '\0';
+-               }
++         state = ReadLine(&line, &size, pll -> pFile);
++         if (state == 1) {
+             if (ExecIO_Options.lDirection != 2) {
+-               push (szInline, ExecIO_Options.lDirection);
++               push (&line, ExecIO_Options.lDirection);
+                }
+             }
+          else {
+-            return ERR_EXECIO_EOF; // EOF before specified number of lines were read
++            free(line.strptr);
++            // EOF before specified number of lines were read
++            return state == -1 ? ERR_EXECIO_NO_STORAGE : ERR_EXECIO_EOF;
+             }
+          ExecIO_Options.lRcdCnt--;
+          }
+       }
++   free(line.strptr);
++   if (state == -1) {
++      return ERR_EXECIO_NO_STORAGE; // Insufficient free storage to load EXECIO
++      }
+ 
+    /* return with successful return code */
+    return 0;
+@@ -674,6 +716,85 @@
+ 
+ /*--------------------------------------------------------------------*/
+ /*                                                                    */
++/* Function:    WriteLine                                             */
++/*                                                                    */
++/* Description: Write a line and its line end.                        */
++/*                                                                    */
++/* Input:       The line                                              */
++/*              File to write to                                      */
++/*                                                                    */
++/* Returns:     False if there was an error                           */
++/*                                                                    */
++/*--------------------------------------------------------------------*/
++
++static bool WriteLine (
++   PRXSTRING line,               /* The line, can hold any character  */
++   FILE * pFile)                 /* File to write to                  */
++   {
++
++   return fwrite(line -> strptr, 1, line -> strlength, pFile) == line -> strlength
++      && fputc('\n', pFile) != EOF;
++   }
++
++
++/*--------------------------------------------------------------------*/
++/*                                                                    */
++/* Function:    WriteError                                            */
++/*                                                                    */
++/* Description: Build the return code of a write that failed, and     */
++/*              reset the error state of the file.                    */
++/*                                                                    */
++/* Input:       File the write failed on                              */
++/*                                                                    */
++/* Returns:     100 + the error number                                */
++/*                                                                    */
++/*--------------------------------------------------------------------*/
++
++static unsigned long WriteError (
++   FILE * pFile)                 /* File the write failed on          */
++   {
++
++   unsigned long rc = ERR_EXECIO_IO + errno;
++   clearerr(pFile);
++   return rc;
++   }
++
++
++/*--------------------------------------------------------------------*/
++/*                                                                    */
++/* Function:    ReadLine                                              */
++/*                                                                    */
++/* Description: Read a line of any length, without its line end.      */
++/*                                                                    */
++/* Input:       Buffer, allocated with malloc() or NULL               */
++/*              Allocated size of the buffer                          */
++/*              File to read from                                     */
++/*                                                                    */
++/* Returns:     1 = a line, 0 = no more lines, -1 = out of memory     */
++/*                                                                    */
++/*--------------------------------------------------------------------*/
++
++static int ReadLine (
++   PRXSTRING line,               /* Buffer, extended as needed        */
++   size_t * size,                /* Allocated size of the buffer      */
++   FILE * pFile)                 /* File to read from                 */
++   {
++
++   errno = 0;
++   ssize_t length = getline(&line -> strptr, size, pFile);
++   if (length < 0) {
++      return errno == ENOMEM ? -1 : 0;
++      }
++   if (length > 0 && line -> strptr[length - 1] == '\n') {
++      length--;
++      }
++   line -> strlength = (size_t)length;
++   return 1;
++   }
++
++
++/*--------------------------------------------------------------------*/
++/*                                                                    */
+ /* Function:    Search_LL                                             */
+ /*                                                                    */
+ /* Description: Search the linked list of files for a match.          */
+@@ -798,14 +919,14 @@
+ /*--------------------------------------------------------------------*/
+ 
+ static void push (
+-   char * pushstr,               /* String to be pushed onto queue    */
++   PRXSTRING pushstr,            /* String to be pushed onto queue    */
+    long lOp)                     /* 0 = FIFO, 1 = LIFO                */
+    {
+ 
+    CONSTRXSTRING rxstr;
+ 
+-   rxstr.strptr = pushstr;
+-   rxstr.strlength = strlen(pushstr);
++   rxstr.strptr = pushstr -> strptr;
++   rxstr.strlength = pushstr -> strlength;
+    RexxAddQueue("SESSION", &rxstr, (size_t)lOp);
+    return;
+    }
+@@ -817,21 +938,20 @@
+ /*                                                                    */
+ /* Description: Pull an item off the current Rexx queue.              */
+ /*                                                                    */
+-/* Input:       None                                                  */
++/* Input:       The pulled string, the caller frees it                */
+ /*                                                                    */
+-/* Returns:     Pointer to the pulled string                          */
++/* Returns:     False if there was no string                          */
+ /*                                                                    */
+ /*--------------------------------------------------------------------*/
+ 
+-static char * pull (
+-   void)                         /* No arguments                      */
++static bool pull (
++   PRXSTRING item)               /* The pulled string                 */
+    {
+ 
+-   RXSTRING       result = {0, NULL};
+-   RexxReturnCode rc;
+-
+-   rc = RexxPullFromQueue("SESSION", &result, NULL, RXQUEUE_WAIT);
+-   return result.strptr;
++   item -> strptr = NULL;
++   item -> strlength = 0;
++   RexxPullFromQueue("SESSION", item, NULL, RXQUEUE_WAIT);
++   return item -> strptr != NULL;
+    }
+ 
+ 
+Index: extensions/hostemu/platform/windows/hostemu.cpp
+===================================================================
+--- extensions/hostemu/platform/windows/hostemu.cpp	(revision 14350)
++++ extensions/hostemu/platform/windows/hostemu.cpp	(working copy)
+@@ -40,6 +40,7 @@
+ #include <string.h>
+ #include <stdio.h>
+ #include <sys/types.h>
++#include <errno.h>
+ #include <windows.h>
+ #include <rexx.h>
+ #include <oorexxapi.h>
+@@ -112,10 +113,19 @@
+ static long queued(
+    void);                        /* No arguments                      */
+ static void push(
+-   char * pushstr,                  /* String to be pushed onto queue    */
++   PRXSTRING pushstr,            /* String to be pushed onto queue    */
+    long lOp);                    /* 0 = FIFO, 1 = LIFO                */
+-static char * pull(
+-   void);                        /* No arguments                      */
++static bool pull(
++   PRXSTRING item);              /* The pulled string                 */
++static bool WriteLine(
++   PRXSTRING line,               /* The line, can hold any character  */
++   FILE * pFile);                /* File to write to                  */
++static int ReadLine(
++   PRXSTRING line,               /* Buffer, extended as needed        */
++   size_t * size,                /* Allocated size of the buffer      */
++   FILE * pFile);                /* File to read from                 */
++static unsigned long WriteError(
++   FILE * pFile);                /* File the write failed on          */
+ 
+ /*--------------------------------------------------------------------*/
+ /*                                                                    */
+@@ -402,7 +412,7 @@
+    char *      Stem;             /* Stem variable name                */
+    char *      Index;            /* Stem index value (string)         */
+    RXSTRING rxVal;               /* Rexx stem variable value          */
+-   int      elements;
++   long     elements;
+ 
+    /* process request */
+    if (ExecIO_Options.lRcdCnt == 0)
+@@ -421,7 +431,7 @@
+       {
+         return ERR_EXECIO_VAR_INVALID; // Variable name supplied on STEM or VAR option was not valid
+       }
+-      elements = atoi(rxVal.strptr);
++      elements = strtol(rxVal.strptr, NULL, 10);
+       RexxFreeMemory(rxVal.strptr);
+       while (ExecIO_Options.lStartRcd <= elements) {
+          snprintf(Index, 32, "%d", ExecIO_Options.lStartRcd);
+@@ -429,8 +439,12 @@
+          {
+            return ERR_EXECIO_VAR_INVALID; // Variable name supplied on STEM or VAR option was not valid
+          }
+-         fputs(rxVal.strptr, pll -> pFile);
+-         fputs("\n", pll -> pFile);
++         if (!WriteLine(&rxVal, pll -> pFile)) {
++            unsigned long rc = WriteError(pll -> pFile);
++            RexxFreeMemory(rxVal.strptr);
++            free(Stem);
++            return rc;
++            }
+          RexxFreeMemory(rxVal.strptr);
+          ExecIO_Options.lStartRcd++;
+          }
+@@ -443,13 +457,20 @@
+          {
+            return ERR_EXECIO_VAR_INVALID; // Variable name supplied on STEM or VAR option was not valid
+          }
+-         fputs(rxVal.strptr, pll -> pFile);
+-         fputs("\n", pll -> pFile);
++         if (!WriteLine(&rxVal, pll -> pFile)) {
++            unsigned long rc = WriteError(pll -> pFile);
++            RexxFreeMemory(rxVal.strptr);
++            free(Stem);
++            return rc;
++            }
+          RexxFreeMemory(rxVal.strptr);
+          ExecIO_Options.lStartRcd++;
+          }
+       }
+-   fflush (pll -> pFile);
++   free(Stem);
++   if (fflush (pll -> pFile) == EOF) {
++      return WriteError(pll -> pFile);
++      }
+ 
+    /* return with successful return code */
+    return 0;
+@@ -472,7 +493,7 @@
+    PLL pll)                      /* Pointer to file linked list item  */
+    {
+ 
+-   char * Item;                  /* Item pulled from the queue        */
++   RXSTRING Item;                /* Item pulled from the queue        */
+    long items;
+ 
+    /* process request */
+@@ -481,9 +502,8 @@
+       }
+    /* start at the proper place in the queue */
+    while (ExecIO_Options.lStartRcd > 1 && queued() > 0) {
+-      Item = pull();
+-      if (Item != NULL) {
+-         RexxFreeMemory(Item);
++      if (pull(&Item)) {
++         RexxFreeMemory(Item.strptr);
+          }
+       ExecIO_Options.lStartRcd--;
+       }
+@@ -491,11 +511,14 @@
+       /* process an "*" record count */
+       items = queued();
+       while (items > 0) {
+-         Item = pull();
+-         if (Item != NULL) {
+-            fputs(Item, pll -> pFile);
+-            fputs("\n", pll -> pFile);
+-            RexxFreeMemory(Item);
++         if (pull(&Item)) {
++            bool written = WriteLine(&Item, pll -> pFile);
++            unsigned long rc = written ? 0 : WriteError(pll -> pFile);
++            RexxFreeMemory(Item.strptr);
++            /* leave the other items in the queue */
++            if (!written) {
++               return rc;
++               }
+             }
+          else {
+             goto return_point;
+@@ -508,11 +531,14 @@
+       while (ExecIO_Options.lRcdCnt > 0) {
+          if (queued() == 0)
+             break;
+-         Item = pull();
+-         if (Item != NULL) {
+-            fputs(Item, pll -> pFile);
+-            fputs("\n", pll -> pFile);
+-            RexxFreeMemory(Item);
++         if (pull(&Item)) {
++            bool written = WriteLine(&Item, pll -> pFile);
++            unsigned long rc = written ? 0 : WriteError(pll -> pFile);
++            RexxFreeMemory(Item.strptr);
++            /* leave the other items in the queue */
++            if (!written) {
++               return rc;
++               }
+             }
+          else {
+             goto return_point;
+@@ -522,7 +548,9 @@
+       }
+ 
+    return_point:
+-   fflush (pll -> pFile);
++   if (fflush (pll -> pFile) == EOF) {
++      return WriteError(pll -> pFile);
++      }
+ 
+    /* return with successful return code */
+    return 0;
+@@ -548,6 +576,9 @@
+    char *   Stem;                /* Stem variable name                */
+    char *   Index;               /* Stem index value (string)         */
+    unsigned long ulRc = 0;       /* Return code                       */
++   RXSTRING line = {0, NULL};    /* The line read                     */
++   size_t size = 0;              /* Allocated size of its buffer      */
++   int state;                    /* ReadLine() return value           */
+    int i;
+ 
+    /* process request */
+@@ -556,10 +587,12 @@
+       return ERR_EXECIO_NO_STORAGE; // Insufficient free storage to load EXECIO
+       }
+ 
+-   // skip until we reach line number 'StartRcd'
+-   for (i = 1; i < ExecIO_Options.lStartRcd; i++)
++   // skip until we reach line number 'StartRcd', or the end of the file
++   for (long skip = 1; skip < ExecIO_Options.lStartRcd; skip++)
+    {
+-     fgets(szInline, sizeof(szInline), pll -> pFile);
++      if (ReadLine(&line, &size, pll -> pFile) != 1) {
++         break;
++         }
+    }
+ 
+    strcpy(Stem, ExecIO_Options.aStem);
+@@ -568,42 +601,48 @@
+ 
+    if (ExecIO_Options.lRcdCnt == -1) {
+       /* process an "*" record count */
+-      while (fgets(szInline, sizeof (szInline), pll -> pFile)) {
+-         if (*(szInline + strlen(szInline) - 1) == '\n')
+-            *(szInline + strlen(szInline) - 1) = '\0';
++      while ((state = ReadLine(&line, &size, pll -> pFile)) == 1) {
+          i++;
+          snprintf(Index, 32, "%d", i);
+-         if (SetRexxVar(Stem, szInline, strlen(szInline)))
++         if (SetRexxVar(Stem, line.strptr, line.strlength))
+          {
++           free(line.strptr);
++           free(Stem);
+            return ERR_EXECIO_VAR_INVALID; // Variable name supplied on STEM or VAR option was not valid
+          }
+          }
++      if (state == -1) {
++         ulRc = ERR_EXECIO_NO_STORAGE; // Insufficient free storage to load EXECIO
++         }
+       }
+    else {
+       /* process a specific record count */
+       while (ExecIO_Options.lRcdCnt > 0) {
+-         if (fgets(szInline, sizeof(szInline), pll -> pFile)) {
+-            if (*(szInline + strlen(szInline) - 1) == '\n') {
+-               *(szInline + strlen(szInline) - 1) = '\0';
+-               }
++         state = ReadLine(&line, &size, pll -> pFile);
++         if (state == 1) {
+             i++;
+             snprintf(Index, 32, "%d", i);
+-            if (SetRexxVar(Stem, szInline, strlen(szInline)))
++            if (SetRexxVar(Stem, line.strptr, line.strlength))
+             {
++              free(line.strptr);
++              free(Stem);
+               return ERR_EXECIO_VAR_INVALID; // Variable name supplied on STEM or VAR option was not valid
+             }
+             }
+          else {
+-            ulRc = ERR_EXECIO_EOF; // EOF before specified number of lines were read
++            // EOF before specified number of lines were read
++            ulRc = state == -1 ? ERR_EXECIO_NO_STORAGE : ERR_EXECIO_EOF;
+             break;
+             }
+          ExecIO_Options.lRcdCnt--;
+          }
+       }
++   free(line.strptr);
+    snprintf(szInline, 32, "%d", i);
+    snprintf(Index, 32, "%d", 0);
+    if (SetRexxVar(Stem, szInline, strlen(szInline)))
+    {
++     free(Stem);
+      return ERR_EXECIO_VAR_INVALID; // Variable name supplied on STEM or VAR option was not valid
+    }
+    free(Stem);
+@@ -629,24 +668,25 @@
+    PLL pll)                      /* Pointer to file linked list item  */
+    {
+ 
+-   int i;
++   RXSTRING line = {0, NULL};    /* The line read                     */
++   size_t size = 0;              /* Allocated size of its buffer      */
++   int state = 1;                /* ReadLine() return value           */
+ 
+    /* process request */
+ 
+-   // skip until we reach line number 'StartRcd'
+-   for (i = 1; i < ExecIO_Options.lStartRcd; i++)
++   // skip until we reach line number 'StartRcd', or the end of the file
++   for (long skip = 1; skip < ExecIO_Options.lStartRcd; skip++)
+    {
+-     fgets(szInline, sizeof(szInline), pll -> pFile);
++      if (ReadLine(&line, &size, pll -> pFile) != 1) {
++         break;
++         }
+    }
+ 
+    if (ExecIO_Options.lRcdCnt == -1) {
+       /* process an "*" record count */
+-      while (fgets (szInline, sizeof (szInline), pll -> pFile)) {
+-         if (*(szInline + strlen (szInline) - 1) == '\n') {
+-            *(szInline + strlen (szInline) - 1) = '\0';
+-            }
++      while ((state = ReadLine(&line, &size, pll -> pFile)) == 1) {
+          if (ExecIO_Options.lDirection != 2) {
+-            push (szInline, ExecIO_Options.lDirection);
++            push (&line, ExecIO_Options.lDirection);
+             }
+          }
+       }
+@@ -653,20 +693,24 @@
+    else {
+       /* process a specific record count */
+       while (ExecIO_Options.lRcdCnt > 0) {
+-         if (fgets (szInline, sizeof (szInline), pll -> pFile)) {
+-            if (*(szInline + strlen (szInline) - 1) == '\n') {
+-               *(szInline + strlen (szInline) - 1) = '\0';
+-               }
++         state = ReadLine(&line, &size, pll -> pFile);
++         if (state == 1) {
+             if (ExecIO_Options.lDirection != 2) {
+-               push (szInline, ExecIO_Options.lDirection);
++               push (&line, ExecIO_Options.lDirection);
+                }
+             }
+          else {
+-            return ERR_EXECIO_EOF; // EOF before specified number of lines were read
++            free(line.strptr);
++            // EOF before specified number of lines were read
++            return state == -1 ? ERR_EXECIO_NO_STORAGE : ERR_EXECIO_EOF;
+             }
+          ExecIO_Options.lRcdCnt--;
+          }
+       }
++   free(line.strptr);
++   if (state == -1) {
++      return ERR_EXECIO_NO_STORAGE; // Insufficient free storage to load EXECIO
++      }
+ 
+    /* return with successful return code */
+    return 0;
+@@ -675,6 +719,95 @@
+ 
+ /*--------------------------------------------------------------------*/
+ /*                                                                    */
++/* Function:    WriteLine                                             */
++/*                                                                    */
++/* Description: Write a line and its line end.                        */
++/*                                                                    */
++/* Input:       The line                                              */
++/*              File to write to                                      */
++/*                                                                    */
++/* Returns:     False if there was an error                           */
++/*                                                                    */
++/*--------------------------------------------------------------------*/
++
++static bool WriteLine (
++   PRXSTRING line,               /* The line, can hold any character  */
++   FILE * pFile)                 /* File to write to                  */
++   {
++
++   return fwrite(line -> strptr, 1, line -> strlength, pFile) == line -> strlength
++      && fputc('\n', pFile) != EOF;
++   }
++
++
++/*--------------------------------------------------------------------*/
++/*                                                                    */
++/* Function:    WriteError                                            */
++/*                                                                    */
++/* Description: Build the return code of a write that failed, and     */
++/*              reset the error state of the file.                    */
++/*                                                                    */
++/* Input:       File the write failed on                              */
++/*                                                                    */
++/* Returns:     100 + the error number                                */
++/*                                                                    */
++/*--------------------------------------------------------------------*/
++
++static unsigned long WriteError (
++   FILE * pFile)                 /* File the write failed on          */
++   {
++
++   unsigned long rc = ERR_EXECIO_IO + errno;
++   clearerr(pFile);
++   return rc;
++   }
++
++
++/*--------------------------------------------------------------------*/
++/*                                                                    */
++/* Function:    ReadLine                                              */
++/*                                                                    */
++/* Description: Read a line of any length, without its line end.      */
++/*                                                                    */
++/* Input:       Buffer, allocated with malloc() or NULL               */
++/*              Allocated size of the buffer                          */
++/*              File to read from                                     */
++/*                                                                    */
++/* Returns:     1 = a line, 0 = no more lines, -1 = out of memory     */
++/*                                                                    */
++/*--------------------------------------------------------------------*/
++
++static int ReadLine (
++   PRXSTRING line,               /* Buffer, extended as needed        */
++   size_t * size,                /* Allocated size of the buffer      */
++   FILE * pFile)                 /* File to read from                 */
++   {
++
++   int c;
++
++   line -> strlength = 0;
++   while ((c = fgetc(pFile)) != EOF) {
++      if (line -> strlength == *size) {
++         size_t newSize = *size == 0 ? 256 : *size * 2;
++         char * newBuffer = (char *)realloc(line -> strptr, newSize);
++         if (newBuffer == NULL) {
++            return -1;
++            }
++         line -> strptr = newBuffer;
++         *size = newSize;
++         }
++      if (c == '\n') {
++         return 1;
++         }
++      line -> strptr[line -> strlength++] = (char)c;
++      }
++   /* the last line can be without a line end */
++   return line -> strlength > 0 ? 1 : 0;
++   }
++
++
++/*--------------------------------------------------------------------*/
++/*                                                                    */
+ /* Function:    Search_LL                                             */
+ /*                                                                    */
+ /* Description: Search the linked list of files for a match.          */
+@@ -799,14 +932,14 @@
+ /*--------------------------------------------------------------------*/
+ 
+ static void push (
+-   char * pushstr,               /* String to be pushed onto queue    */
++   PRXSTRING pushstr,            /* String to be pushed onto queue    */
+    long lOp)                     /* 0 = FIFO, 1 = LIFO                */
+    {
+ 
+    CONSTRXSTRING rxstr;
+ 
+-   rxstr.strptr = pushstr;
+-   rxstr.strlength = strlen(pushstr);
++   rxstr.strptr = pushstr -> strptr;
++   rxstr.strlength = pushstr -> strlength;
+    RexxAddQueue("SESSION", &rxstr, (size_t)lOp);
+    return;
+    }
+@@ -818,21 +951,20 @@
+ /*                                                                    */
+ /* Description: Pull an item off the current Rexx queue.              */
+ /*                                                                    */
+-/* Input:       None                                                  */
++/* Input:       The pulled string, the caller frees it                */
+ /*                                                                    */
+-/* Returns:     Pointer to the pulled string                          */
++/* Returns:     False if there was no string                          */
+ /*                                                                    */
+ /*--------------------------------------------------------------------*/
+ 
+-static char * pull (
+-   void)                         /* No arguments                      */
++static bool pull (
++   PRXSTRING item)               /* The pulled string                 */
+    {
+ 
+-   RXSTRING       result = {0, NULL};
+-   RexxReturnCode rc;
+-
+-   rc = RexxPullFromQueue("SESSION", &result, NULL, RXQUEUE_WAIT);
+-   return result.strptr;
++   item -> strptr = NULL;
++   item -> strlength = 0;
++   RexxPullFromQueue("SESSION", item, NULL, RXQUEUE_WAIT);
++   return item -> strptr != NULL;
+    }
+ 
+ 
