@@ -313,3 +313,43 @@ Index: ooRexx/extensions/rxftp/rxftp.testGroup
 +  end
 +  client~close
 +  door~close
+Index: ooRexx/base/class/Stem.testGroup
+===================================================================
+--- ooRexx/base/class/Stem.testGroup	(revision 14352)
++++ ooRexx/base/class/Stem.testGroup	(working copy)
+@@ -1000,6 +1000,35 @@
+      self~assertEquals("STEM"i"."tails, package~findRoutine("r"i)~call)
+   end
+ 
++-- the buffer for a long tail must grow with every piece: only the first time it
++-- did, and the other pieces overwrote the objects after it
++::method "test_long_tail_pieces"
++  -- strings with gaps in between, for the buffer
++  do i = 1 to 20000
++    s.i = copies("b", 100)
++  end
++  do i = 1 to 20000 by 3
++    drop s.i
++  end
++  v. = 0
++  do i = 1 to 300
++    a = copies(d2c(65 + i // 26), 3000)
++    v.a.a = i
++    self~assertSame(i, v.a.a)
++    self~assertSame(i, v.[a, a])
++    self~assertSame(i, v.[a"."a])
++    v.a.a.a = -i
++    self~assertSame(-i, v.a.a.a)
++  end
++  do i = 2 to 20000 by 3
++    if s.i \== copies("b", 100) then self~fail("s."i "has changed")
++  end
++  -- pieces bigger than a memory segment
++  a = copies("a", 1100000)
++  v.a.a = "long"
++  self~assertSame("long", v.a.a)
++  self~assertTrue(v.~hasIndex(a"."a))
++
+ ::routine "sameContent"
+   use arg coll_1, coll_2
+ 
