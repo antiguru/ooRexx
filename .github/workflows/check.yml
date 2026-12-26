@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  REV: "14350"
+  REV: "14384"
 
 jobs:
   source:
@@ -112,7 +112,7 @@ jobs:
           assign letter=V
           "@ | Set-Content -Encoding ascii "$w\dp.txt"
           diskpart /s "$w\dp.txt"
-          foreach ($part in 'close', 'retry', 'append', 'execio') {
+          foreach ($part in 'close', 'reopen', 'retry', 'append', 'execio') {
             $o = "$w\disk.$part.txt"
             $p = Start-Process rexx.exe -ArgumentList "$w\src\fulldisk.rex", $part, 'V:\' -NoNewWindow -PassThru -RedirectStandardOutput $o -RedirectStandardError "$o.err"
             $h = $p.Handle

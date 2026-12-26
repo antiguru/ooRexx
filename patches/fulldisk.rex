@@ -6,7 +6,7 @@ call SysFileDelete f; call SysFileDelete ballast
 call on notready name nr
 failed = 0
 parse value SysDriveInfo(dir~left(2)) with . free .
-keep = (part = 'close')~?(0, 40000)     -- bytes we leave for the data
+keep = (part = 'close' | part = 'reopen')~?(0, 40000)     -- bytes we leave for the data
 call charout ballast, copies('b', free - keep); call charout ballast
 failed = 0
 select case part
@@ -16,6 +16,13 @@ select case part
     failed = 0
     closed = stream(f, 'c', 'close')
     say part 'close' closed 'failed' failed
+  end
+  when 'reopen' then do                 -- use the stream again after a close that failed
+    s = .stream~new(f); s~open('write replace'); s~lineout(copies('x', 3000))
+    say part 'close' s~close
+    call SysFileDelete ballast
+    say part 'open' s~open('write replace') 'lineout' s~lineout('abc') 'close' s~close
+    say part 'open' s~open('read') 'linein' s~linein 'close' s~close
   end
   when 'execio' then do
     address hostemu

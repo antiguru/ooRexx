@@ -3,5 +3,3 @@ ooRexx/base/class/File.testGroup
 ooRexx/base/bif/LINEOUT.testGroup
 ooRexx/base/bif/CHAROUT.testGroup
 ooRexx/extensions/hostemu/hostemu.testGroup
-ooRexx/extensions/rxftp/rxftp.testGroup
-ooRexx/base/class/Stem.testGroup

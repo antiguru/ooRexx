@@ -1,8 +1,8 @@
 Index: ooRexx/base/class/Stream.testGroup
 ===================================================================
---- ooRexx/base/class/Stream.testGroup	(revision 14350)
+--- ooRexx/base/class/Stream.testGroup	(revision 14352)
 +++ ooRexx/base/class/Stream.testGroup	(working copy)
-@@ -112,6 +112,48 @@
+@@ -112,6 +112,75 @@
    self~assertSame("READY:", ret)
  
  
@@ -48,308 +48,33 @@ Index: ooRexx/base/class/Stream.testGroup
 +  .file~new(target)~delete
 +  self~assertEquals(expected, actual)
 +
++-- a stream can be used again after a close that failed
++::method test_disk_full_reopen
++  if .ooRexxUnit.OSName = "WINDOWS" then return
++
++  program = "delMe.stream.diskfull.rex"
++  target = "delMe.stream.diskfull.out"
++  code = .array~of( -
++    "parse arg file", -
++    "s = .stream~new(file)", -
++    "s~open('write replace')", -
++    "s~lineout(copies('x', 3000))", -
++    "say s~close~left(6)", -
++    "say s~open('read')", -
++    "say s~charin(1, 5)", -
++    "say s~close")
++  .file~new(program)~delete
++  .file~writeLines(program, code, "Replace")
++  .file~new(target)~delete
++
++  rexx = .rexxinfo~executable~absolutePath
++  output = .array~new
++  address sh "trap '' XFSZ; ulimit -f 1; '"rexx"'" program target -
++    with output using (output) error using (.array~new)
++  .file~new(program)~delete
++  .file~new(target)~delete
++  self~assertEquals(.array~of("ERROR:", "READY:", "xxxxx", "READY:"), output)
++
  ::method test_charin_large_pieces
    -- bug #2208: a CHARIN at least as large as the stream's buffer (4096)
    -- reads straight into its result; mixed with small reads, positioned
-Index: ooRexx/base/class/File.testGroup
-===================================================================
---- ooRexx/base/class/File.testGroup	(revision 14350)
-+++ ooRexx/base/class/File.testGroup	(working copy)
-@@ -1096,4 +1096,35 @@
-     self~assertTrue(file~canWrite, "canWrite, closed after" how)
-   end
- 
-+
-+-- an item without a string value raises an error, which must not cost the file
-+-- its contents
-+::method test_write_error_keeps_file
-+  file = .File~new("delMe.file.keep")
-+  bad = .FileTestNoString~new
-+  do mode over "Replace", "Append"
-+    .File~writeChars(file, "old", "Replace")
-+    self~assertTrue(self~writeFails("writeLines", file, .array~of("new", bad), mode), "writeLines" mode)
-+    self~assertSame("old", .File~readChars(file), "writeLines" mode)
-+    self~assertTrue(self~writeFails("writeChars", file, bad, mode), "writeChars" mode)
-+    self~assertSame("old", .File~readChars(file), "writeChars" mode)
-+  end
-+  file~delete
-+  -- and must not make a file
-+  self~assertTrue(self~writeFails("writeLines", file, .array~of(bad), "Replace"))
-+  self~assertFalse(file~exists)
-+
-+::method writeFails private
-+  signal on syntax
-+  .File~sendWith(arg(1), .array~of(arg(2), arg(3), arg(4)))
-+  return .false
-+syntax:
-+  return .true
-+
- ::options all syntax
-+
-+
-+-- raises an error when asked for its string value
-+::class FileTestNoString
-+::method request
-+  raise syntax 93.900 array ("no string value")
-Index: ooRexx/extensions/hostemu/hostemu.testGroup
-===================================================================
---- ooRexx/extensions/hostemu/hostemu.testGroup	(revision 14350)
-+++ ooRexx/extensions/hostemu/hostemu.testGroup	(working copy)
-@@ -286,5 +286,71 @@
-   self~assertSameList(self~fileLines~section(1, lines), self~toArray(diskr.))
-   self~diskwFileDelete
- 
-+-- a line can have any length and hold any character
-+::method test_execio_any_line
-+  address "hostemu"
-+  lines = .array~of("a" || "00"x || "b", "00"x, copies("x", 99999), copies("y", 200000), "", "last")
-+  -- stem to file to stem
-+  diskw. = self~toStem(lines)
-+  self~diskwFileDelete
-+  "execio * diskw" self~diskwFile "(finis stem diskw."
-+  self~assertEquals(0, rc)
-+  "execio * diskr" self~diskwFile "(finis stem diskr."
-+  self~assertEquals(0, rc)
-+  self~assertSameList(lines, self~toArray(diskr.))
-+  -- the line number counts lines, not pieces of them
-+  "execio 1 diskr" self~diskwFile "5 (finis stem diskr."
-+  self~assertEquals(0, rc)
-+  self~assertSame("", diskr.1)
-+  "execio 1 diskr" self~diskwFile "6 (finis stem diskr."
-+  self~assertEquals(0, rc)
-+  self~assertSame("last", diskr.1)
-+  -- queue to file to queue
-+  self~session~empty
-+  do line over lines
-+    self~session~queue(line)
-+  end
-+  self~diskwFileDelete
-+  "execio * diskw" self~diskwFile "(finis"
-+  self~assertEquals(0, rc)
-+  "execio * diskr" self~diskwFile "(finis"
-+  self~assertEquals(0, rc)
-+  self~assertSameList(lines, self~session~makeArray)
-+  self~session~empty
-+  self~diskwFileDelete
- 
-+-- a count too big for an integer was taken modulo 2**32
-+::method test_execio_huge_numbers
-+  address "hostemu"
-+  "execio 4294967297 diskr" self~diskrFile "(finis stem diskr."
-+  self~assertEquals(2, rc)
-+  self~assertSame(self~diskrLines~items, diskr.0)
-+  "execio 1 diskr" self~diskrFile "4294967297 (finis stem diskr."
-+  self~assertEquals(2, rc)
-+  self~assertEquals(0, diskr.0)
-+
-+-- the options can be given in any order
-+::method test_execio_diskr_skip_any_order
-+  address "hostemu"
-+  self~session~empty
-+  do options over "skip", "skip lifo", "lifo skip", "skip fifo", "skip lifo finis"
-+    "execio 2 diskr" self~diskrFile "("options
-+    self~assertEquals(0, rc, options)
-+    self~assertEquals(0, self~session~queued, options)
-+  end
-+
-+-- a write that fails gives a return code
-+::method test_execio_diskw_error
-+  if \.File~new("/dev/full")~exists then return
-+  address "hostemu"
-+  -- 28 is ENOSPC
-+  diskw. = self~toStem(self~fileLines)
-+  'execio * diskw "/dev/full" (finis stem diskw.'
-+  self~assertEquals(128, rc)
-+  self~session~empty
-+  self~session~queue("line")
-+  'execio * diskw "/dev/full" (finis'
-+  self~assertEquals(128, rc)
-+
-+
- ::options all syntax
-Index: ooRexx/extensions/rxftp/rxftp.testGroup
-===================================================================
---- /dev/null
-+++ ooRexx/extensions/rxftp/rxftp.testGroup
-@@ -0,0 +1,141 @@
-+#!/usr/bin/env rexx
-+/*----------------------------------------------------------------------------*/
-+/*                                                                            */
-+/* Copyright (c) 2026 Rexx Language      Association. All rights reserved.    */
-+/*                                                                            */
-+/* This program and the accompanying materials are made available under       */
-+/* the terms of the Common Public License v1.0 which accompanies this         */
-+/* distribution. A copy is also available at the following address:           */
-+/* https://www.oorexx.org/license.html                                        */
-+/*                                                                            */
-+/* Redistribution and use in source and binary forms, with or                 */
-+/* without modification, are permitted provided that the following            */
-+/* conditions are met:                                                        */
-+/*                                                                            */
-+/* Redistributions of source code must retain the above copyright             */
-+/* notice, this list of conditions and the following disclaimer.              */
-+/* Redistributions in binary form must reproduce the above copyright          */
-+/* notice, this list of conditions and the following disclaimer in            */
-+/* the documentation and/or other materials provided with the distribution.   */
-+/*                                                                            */
-+/* Neither the name of Rexx Language Association nor the names                */
-+/* of its contributors may be used to endorse or promote products             */
-+/* derived from this software without specific prior written permission.      */
-+/*                                                                            */
-+/* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS        */
-+/* "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT          */
-+/* LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS          */
-+/* FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT   */
-+/* OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,      */
-+/* SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED   */
-+/* TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA,        */
-+/* OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY     */
-+/* OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING    */
-+/* NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS         */
-+/* SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.               */
-+/*                                                                            */
-+/*----------------------------------------------------------------------------*/
-+
-+parse source . . s
-+group = .TestGroup~new(s)
-+group~add(.rxftp.testGroup)
-+if group~isAutomatedTest then return group
-+suite = group~suite
-+testResult = suite~execute
-+testResult~print
-+return testResult
-+
-+::requires 'ooTest.frm'
-+::requires 'rxftp.cls'
-+::requires 'streamsocket.cls'
-+
-+::class "rxftp.testGroup" public subclass ooTestCase
-+
-+::method tearDown
-+  .File~new("delMe.rxftp")~delete
-+
-+-- run a download from a server that gives this answer to RETR
-+::method download private
-+  use strict arg answer, contents
-+  server = .rxftpTestServer~new(answer, contents)
-+  ftp = .rxftp~new
-+  ftp~ftpSetMode("PASSIVE")
-+  self~assertEquals(0, ftp~ftpSetUser(server~address, "user", "secret"))
-+  answered = ftp~ftpGet("delMe.rxftp", "remote", "Binary")
-+  ftp~ftpLogoff
-+  return answered
-+
-+-- a download that the server refuses must not touch the local file
-+::method test_get_refused_keeps_file
-+  file = .File~new("delMe.rxftp")
-+  .File~writeChars(file, "old contents", "Replace")
-+  self~assertEquals(-1, self~download("550 no such file", "new"))
-+  self~assertSame("old contents", .File~readChars(file))
-+
-+-- nor leave an empty one
-+::method test_get_refused_makes_no_file
-+  self~assertEquals(-1, self~download("550 no such file", "new"))
-+  self~assertFalse(.File~new("delMe.rxftp")~exists)
-+
-+::method test_get_replaces_file
-+  file = .File~new("delMe.rxftp")
-+  do contents over "new", "", copies("0123456789", 10000)
-+    .File~writeChars(file, "old contents", "Replace")
-+    self~assertEquals(0, self~download("150 here it comes", contents))
-+    self~assertSame(contents, .File~readChars(file))
-+    file~delete
-+    self~assertEquals(0, self~download("150 here it comes", contents))
-+    self~assertSame(contents, .File~readChars(file))
-+  end
-+
-+-- an FTP server for one session and passive downloads
-+::class rxftpTestServer
-+::method init
-+  expose door answer contents
-+  use strict arg answer, contents
-+  door = self~listen
-+  self~serve
-+
-+::method address
-+  expose door
-+  return "127.0.0.1:"door~getSockName~port
-+
-+::method listen private
-+  door = .Socket~new
-+  door~bind(.InetAddress~new("127.0.0.1", 0))
-+  door~listen(1)
-+  return door
-+
-+::method serve unguarded
-+  expose door answer contents
-+  reply
-+  client = .StreamSocket~new(door~accept)
-+  client~lineOut("220 ready")
-+  do until verb == "QUIT"
-+    line = client~lineIn
-+    if client~state \== "READY" then leave
-+    parse var line verb .
-+    select case verb
-+      when "PASV" then do
-+        data = self~listen
-+        port = data~getSockName~port
-+        client~lineOut("227 ok (127,0,0,1,"port % 256","port // 256")")
-+      end
-+      when "RETR" then do
-+        client~lineOut(answer)
-+        peer = data~accept
-+        if answer~left(1) = 1 then do
-+          rest = contents
-+          do while rest \== ""
-+            rest = rest~substr(peer~send(rest) + 1)
-+          end
-+        end
-+        peer~close
-+        data~close
-+        if answer~left(1) = 1 then client~lineOut("226 done")
-+      end
-+      otherwise client~lineOut("200 ok")
-+    end
-+  end
-+  client~close
-+  door~close
-Index: ooRexx/base/class/Stem.testGroup
-===================================================================
---- ooRexx/base/class/Stem.testGroup	(revision 14352)
-+++ ooRexx/base/class/Stem.testGroup	(working copy)
-@@ -1000,6 +1000,35 @@
-      self~assertEquals("STEM"i"."tails, package~findRoutine("r"i)~call)
-   end
- 
-+-- the buffer for a long tail must grow with every piece: only the first time it
-+-- did, and the other pieces overwrote the objects after it
-+::method "test_long_tail_pieces"
-+  -- strings with gaps in between, for the buffer
-+  do i = 1 to 20000
-+    s.i = copies("b", 100)
-+  end
-+  do i = 1 to 20000 by 3
-+    drop s.i
-+  end
-+  v. = 0
-+  do i = 1 to 300
-+    a = copies(d2c(65 + i // 26), 3000)
-+    v.a.a = i
-+    self~assertSame(i, v.a.a)
-+    self~assertSame(i, v.[a, a])
-+    self~assertSame(i, v.[a"."a])
-+    v.a.a.a = -i
-+    self~assertSame(-i, v.a.a.a)
-+  end
-+  do i = 2 to 20000 by 3
-+    if s.i \== copies("b", 100) then self~fail("s."i "has changed")
-+  end
-+  -- pieces bigger than a memory segment
-+  a = copies("a", 1100000)
-+  v.a.a = "long"
-+  self~assertSame("long", v.a.a)
-+  self~assertTrue(v.~hasIndex(a"."a))
-+
- ::routine "sameContent"
-   use arg coll_1, coll_2
- 
